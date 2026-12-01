@@ -16,11 +16,15 @@ from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBa
 from .embed_codec import dequantize, gather
 from .linear import Exl3ShardParam, release
 
-EMBED_SUFFIXES = ("qweight", "scales", "weight")
+EMBED_SUFFIXES = ("qweight", "scales", "weight", "trellis", "signs")
+# exllamav3 >= 1.6.7 trellis-coded table (`<key>.trellis` int16 rows + `<key>.signs`): per row, `groups` rings of
+# 1 + 16 K words (fp16 scale + K-bit trellis over GROUP_DIM columns), decoded by the extension's ngram_dequant.
+GROUP_DIM = 256
 
 
 class Exl3EmbeddingMethod(QuantizeMethodBase):
-    """int8 rows with a per-row scale, int4 with per-group scales, or a dense table, whichever the pack carries."""
+    """int8 rows with a per-row scale, int4 with per-group scales, an exllamav3 trellis table, or a dense table, whichever
+    the pack carries."""
 
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
                        input_size, output_size, params_dtype, **extra_weight_attrs):
@@ -38,11 +42,24 @@ class Exl3EmbeddingMethod(QuantizeMethodBase):
         w = layer.weight.shards.get(0)
         dev = next((t.device for t in (q, w) if t is not None and t.device.type == "cuda"),
                    torch.device("cuda", torch.cuda.current_device()))
+        t = layer.trellis.shards.get(0)
+        sg = layer.signs.shards.get(0)
         release(layer, EMBED_SUFFIXES)
         # vLLM's speculative proposer reads `<embed>.weight` (EAGLE/DFlash width check), so keep the name, as None.
         layer.weight = None
         layer.exl3_embed_q = None
         layer.exl3_embed = None
+        layer.exl3_embed_t = None
+        if t is not None:
+            if sg is None:
+                raise RuntimeError("embed_tokens: trellis without signs")
+            groups, words = sg.shape[0], t.shape[1]
+            if words % groups or (words // groups - 1) % 16 or sg.shape[1] != GROUP_DIM:
+                raise RuntimeError(f"embed_tokens: trellis rows of {words} words do not split into {groups} rings")
+            layer.exl3_embed_t = torch.nn.Parameter(t.to(dev).contiguous(), requires_grad=False)
+            layer.exl3_embed_sg = torch.nn.Parameter(sg.to(dev, torch.half).contiguous(), requires_grad=False)
+            layer.exl3_embed_k = (words // groups - 1) // 16
+            return
         if q is None:
             # No table at all: a DFlash/EAGLE draft, whose module vLLM replaces with the target's after loading
             # (_maybe_share_embeddings). embedding() complains if it is ever used.
@@ -56,6 +73,8 @@ class Exl3EmbeddingMethod(QuantizeMethodBase):
                                                 requires_grad=False)
 
     def embedding(self, layer, input_: torch.Tensor) -> torch.Tensor:
+        if layer.exl3_embed_t is not None:
+            return _trellis_rows(layer, input_, layer.exl3_params_dtype)
         if layer.exl3_embed_q is None and layer.exl3_embed is None:
             raise RuntimeError("embed_tokens: empty table (a draft whose embeddings were not shared with the target)")
         if layer.exl3_embed_q is None:
@@ -65,7 +84,10 @@ class Exl3EmbeddingMethod(QuantizeMethodBase):
         return gather(layer.exl3_embed_q, layer.exl3_embed_s, input_, layer.exl3_embed_s.dtype)
 
     def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        if layer.exl3_embed_q is None:
+        if layer.exl3_embed_t is not None:
+            ids = torch.arange(layer.exl3_embed_t.shape[0], device=x.device)
+            w = _trellis_rows(layer, ids, x.dtype)
+        elif layer.exl3_embed_q is None:
             w = layer.exl3_embed
         else:
             w = dequantize(layer.exl3_embed_q, layer.exl3_embed_s, x.dtype)
@@ -73,11 +95,26 @@ class Exl3EmbeddingMethod(QuantizeMethodBase):
         return out + bias if bias is not None else out
 
 
+def _trellis_rows(layer, ids: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Decoded rows `ids` of a trellis table: only the gathered rows are decoded, the table stays quantized."""
+    from exllamav3.ext import exllamav3_ext as ext
+    t, sg = layer.exl3_embed_t, layer.exl3_embed_sg
+    groups = sg.shape[0]
+    flat = ids.reshape(-1)
+    rings = t[flat].view(flat.numel() * groups, -1)
+    out = torch.empty((flat.numel() * groups, GROUP_DIM), dtype=torch.half, device=t.device)
+    ext.ngram_dequant(rings, layer.exl3_embed_k, None, sg, out, True)
+    out = out.view(flat.numel(), groups * GROUP_DIM)[:, :layer.embedding_dim]
+    return out.to(dtype).reshape(*ids.shape, -1)
+
+
 def _cut_tp(layer):
     si = layer.shard_indices
     a, b = si.org_vocab_start_index, si.org_vocab_end_index
     n = layer.num_embeddings_per_partition
     for name in EMBED_SUFFIXES:
+        if name == "signs":         # per ring group, not per vocabulary row
+            continue
         d = getattr(layer, name).shards
         if 0 not in d:
             continue

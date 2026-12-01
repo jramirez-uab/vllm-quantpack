@@ -420,6 +420,72 @@ _DSpark.refresh_derived_weights = _refresh_derived_weights
 _DSpark.compute_base_logits = _compute_base_logits
 
 
+# --- DSpark draft stored inside an exllamav3 >= 1.6.8 pack -----------------------------------------------------------
+# exllamav3's own Inkling2 conversion keeps the draft in the model shards (unprefixed names: layers.N.*, markov_head.*,
+# fuse_weight, mask_embed, norm.weight), EXL3-quantized at --mtp_bits, instead of a BF16 mtp.safetensors. Such a pack
+# has no mtp.safetensors: the draft then reads the model shards, keeps the unprefixed tensors and decodes the EXL3 ones.
+_orig_dspark_init = _DSpark.__init__
+_orig_dspark_load = _DSpark.load_weights
+
+
+def _embedded_draft(model_dir: str) -> bool:
+    import json
+    if not model_dir or os.path.exists(os.path.join(model_dir, "mtp.safetensors")):
+        return False
+    try:
+        with open(os.path.join(model_dir, "model.safetensors.index.json")) as f:
+            names = json.load(f)["weight_map"]
+    except (OSError, ValueError, KeyError):
+        names = {}
+        try:
+            from safetensors import safe_open
+            with safe_open(os.path.join(model_dir, "model.safetensors"), "pt") as f:
+                names = dict.fromkeys(f.keys())
+        except Exception:
+            return False
+    return "fuse_weight" in names
+
+
+def _dspark_init(self, *, vllm_config, prefix: str = ""):
+    _orig_dspark_init(self, vllm_config=vllm_config, prefix=prefix)
+    model_dir = getattr(vllm_config.speculative_config.draft_model_config, "model", None)
+    self._qp_embedded = _embedded_draft(model_dir)
+    if self._qp_embedded:
+        self.allow_patterns_overrides = ["model*.safetensors"]     # read by the loader from the instance
+
+
+def _dspark_load_weights(self, weights):
+    if not getattr(self, "_qp_embedded", False):
+        return _orig_dspark_load(self, weights)
+    from ...exl3.dense import dequantize, split_exl3_name
+    params = dict(self.named_parameters())
+
+    def draft_only():
+        groups: dict[str, dict] = {}
+        for name, w in weights:
+            if name.startswith("model."):          # the target's tensors
+                continue
+            parts = split_exl3_name(name)
+            if parts is not None:
+                groups.setdefault(parts[0], {})[parts[1]] = w
+                continue
+            p = params.get(f"model.{name}")
+            if p is None:                          # stacked names (q_proj -> qkv_proj) keep the checkpoint dtype rule
+                p = next((params[f"model.{name}".replace(o, n)] for o, n, _ in self._stacked
+                          if o in name and f"model.{name}".replace(o, n) in params), None)
+            if p is not None and w.dtype != p.dtype and w.is_floating_point():
+                w = w.to(p.dtype)
+            yield name, w
+        for mod, parts in groups.items():
+            yield f"{mod}.weight", dequantize(parts)
+
+    return _orig_dspark_load(self, draft_only())
+
+
+_DSpark.__init__ = _dspark_init
+_DSpark.load_weights = _dspark_load_weights
+
+
 # --- the model ------------------------------------------------------------------------------------------------------------
 
 @contextlib.contextmanager
@@ -479,8 +545,23 @@ class Inkling2LoopForConditionalGeneration(_Base):
         experts = {n: m for n, m in self.named_modules() if isinstance(m, Exl3Inkling2Experts)}
         ours = {n for n, p in params.items() if isinstance(p, Exl3ShardParam)}
 
+        from ...exl3.dense import dequantize, split_exl3_name
+        vision: dict[str, dict] = {}
+
         def rest():
             for name, w in weights:
+                if not name.startswith("model."):
+                    # exllamav3 >= 1.6.8 packs carry the DSpark draft in the model shards (unprefixed): the draft
+                    # model loads it (see _dspark_load_weights)
+                    continue
+                if name.startswith("model.visual."):
+                    # the vision tower is plain nn.Linear: EXL3 vision tensors are decoded to dense weights
+                    parts = split_exl3_name(name)
+                    if parts is not None:
+                        vision.setdefault(parts[0], {})[parts[1]] = w
+                        continue
+                    yield name, w
+                    continue
                 n, shard = self._rename(name)
                 m = _EXPERT.match(n)
                 if m is not None and m.group("mod") in experts:
@@ -496,6 +577,8 @@ class Inkling2LoopForConditionalGeneration(_Base):
                 if p is not None and w.dtype != p.dtype and w.is_floating_point() and p.is_floating_point():
                     w = w.to(p.dtype)
                 yield name, w
+            for mod, parts in vision.items():
+                yield f"{mod}.weight", dequantize(parts)
 
         with _hidden_params(self, ours):
             loaded = super().load_weights(rest())
