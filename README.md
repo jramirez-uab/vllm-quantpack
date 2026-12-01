@@ -24,6 +24,9 @@ model-family fixes they need, in stock vLLM: no patch to vLLM, no per-model plug
     and `int4_per_token_head` / `k8v4_per_token_head` KV caches in its attention. On GPUs below sm_90 it also loads
     Ampere versions of the nightly's Inkling 2 CUDA modules, only when vLLM is the exact nightly they were written
     against (`0.34.0rc1.dev1136+gcb19fedd8`, checked by SHA-256 of each file); any other vLLM build is left alone.
+    Packs made by exllamav3 1.6.8 itself (e.g. turboderp's Inkling-2-Mini EXL3) also load: their EXL3 embedding table
+    stays quantized (only the looked-up rows are decoded), and their EXL3 vision tower and DSpark draft, stored in the
+    main shards, are decoded to BF16 at load time.
 - vLLM's int4 KV cache (`--kv-cache-dtype int4_per_token_head`, TRITON_ATTN backend), made exact and fast enough to
   serve 262k-token sessions: see [int4 KV cache](#int4-kv-cache).
 - vLLM's TurboQuant KV cache (`--kv-cache-dtype turboquant_k8v4` and the other presets), made correct with
@@ -146,7 +149,8 @@ gives 88 at 260k on the RTX PRO 6000). Prefill is at fp8 speed. For long session
 - vLLM 0.34 (0.31 and 0.33 also work; `k8v4_per_token_head` needs 0.33 or newer). vLLM 0.34 moved the Qwen 3.5 / 3.6
   model to a new module: use 0.1.6 or newer of this plugin there, or the vision tower fails to load with
   `There is no module or parameter named 'blocks.0.attn.k_proj' in Qwen3_VisionTransformer`.
-- exllamav3 1.6.5, as the prebuilt wheel that matches your torch and CUDA. The prebuilt wheels are on the
+- exllamav3 1.6.5 or newer (1.6.8 for packs made by exllamav3 1.6.8 and for its native Inkling 2 fused MoE kernel),
+  as the prebuilt wheel that matches your torch and CUDA. The prebuilt wheels are on the
   [exllamav3 releases](https://github.com/turboderp-org/exllamav3/releases) page; PyPI only has a generic wheel that
   compiles the CUDA kernels on first use (it needs a CUDA toolkit and takes a while). For vLLM 0.31 (torch 2.13.0, CUDA 13):
   ```
