@@ -47,6 +47,20 @@ _LAYERS: list = []          # index -> _Experts (the custom op only receives the
 _BUFFERS: dict = {}         # (device, name) -> kernel scratch tensor, shared by all layers
 
 
+
+def _exl3_moe(ext, *args):
+    """Call ext.exl3_moe with the 1.6.7 argument list (act_limit is args[28]); exllamav3 1.6.8 inserts
+    act_limit2 after act_limit and appends an optional processing order, with no defaults."""
+    global _MOE_NEW_SIG
+    if _MOE_NEW_SIG is None:
+        _MOE_NEW_SIG = "arg36" in (ext.exl3_moe.__doc__ or "")
+    if _MOE_NEW_SIG:
+        args = args[:29] + (0.0,) + args[29:] + (None,)
+    ext.exl3_moe(*args)
+
+
+_MOE_NEW_SIG = None
+
 def _buffer(device, name, shape, dtype):
     key = (str(device), name)
     t = _BUFFERS.get(key)
@@ -116,7 +130,7 @@ class _Experts:
     def fused(self, y, out, count, tok_sorted, w_sorted, num_active, lo, hi):
         from exllamav3.ext import exllamav3_ext as ext
         g, u, d = self.gate, self.up, self.down
-        ext.exl3_moe(y, out, count, tok_sorted, w_sorted, self.tsg, self.tsu, self.tig, self.tiu,
+        _exl3_moe(ext, y, out, count, tok_sorted, w_sorted, self.tsg, self.tsu, self.tig, self.tiu,
                      2 if self.gateless else 0,   # relu² gateless / silu
                      g.K, u.K, d.K,
                      g.p_trellis, g.p_suh, g.p_svh, u.p_trellis, u.p_suh, u.p_svh,
@@ -145,7 +159,7 @@ class _Experts:
                                                d.p_trellis, d.p_suh, d.p_svh)]
         tiers = ((1, 63, 16), (64, R, 64)) if g.mul1 else ((1, R, 16),)   # wide row tiles exist for mul1 only
         for lo, hi, m_tile in tiers:
-            ext.exl3_moe(y, out, vcount, tok_sorted, w_sorted, self.tsg, self.tsu, self.tig, self.tiu,
+            _exl3_moe(ext, y, out, vcount, tok_sorted, w_sorted, self.tsg, self.tsu, self.tig, self.tiu,
                          2 if self.gateless else 0, g.K, u.K, d.K, *tabs,
                          g.mcg, g.mul1, u.mcg, u.mul1, d.mcg, d.mul1,
                          0.0, -1, None, None, lo, hi, m_tile)
