@@ -135,6 +135,38 @@ def _patch(src_quant: str, dst: str, ks: set[int]) -> list[str]:
     return files
 
 
+class _Native:
+    """exllamav3 >= 1.6.8 ships the softcapped SwiGLU in exl3_moe_coop itself (MOE_COOP_ACT_SOFTCAP: gate cap in
+    act_limit, up cap in act_limit2, same formula as _SOFTCAP). Same call signature as the private build."""
+
+    def __init__(self, ext, act: int):
+        self.ext, self.act = ext, act
+
+    def inkling_moe_coop(self, x, sel, rw, min_expert, max_expert, hi, g_t, g_suh, g_svh, u_t, u_suh, u_svh,
+                         d_t, d_suh, d_svh, kg, ku, kd, mcg, mul1, gate_cap, up_cap,
+                         had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out):
+        try:
+            self.ext.exl3_moe_coop(x, sel, rw, min_expert, max_expert, hi, g_t, g_suh, g_svh, u_t, u_suh, u_svh,
+                                   d_t, d_suh, d_svh, None, None, None, kg, ku, kd, mcg, mul1,
+                                   self.act, gate_cap, up_cap, True,
+                                   had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out, None, None)
+        except RuntimeError as e:
+            raise RuntimeError(f"{e} (x {tuple(x.shape)} sel {tuple(sel.shape)} {sel.dtype} "
+                               f"rw {tuple(rw.shape)} {rw.dtype})") from None
+
+
+def _native(quant_dir: str):
+    """The native softcap activation id of the installed exllamav3, or None (older: needs the private build)."""
+    if os.environ.get("VLLM_QUANTPACK_INKLING2_COOP_NATIVE", "1") == "0":
+        return None
+    try:
+        h = open(os.path.join(quant_dir, "exl3_moe_coop.cuh")).read()
+    except OSError:
+        return None
+    m = re.search(r"#define MOE_COOP_ACT_SOFTCAP (\d+)\b", h)
+    return int(m.group(1)) if m and "act_limit2" in h else None
+
+
 def load(ks: set[int]):
     """The extension for these integer bit widths, or None (disabled, failed build or sources changed)."""
     if os.environ.get("VLLM_QUANTPACK_INKLING2_COOP", "1") == "0":
@@ -144,6 +176,17 @@ def load(ks: set[int]):
         if key in _mods:
             return _mods[key]
         mod = None
+        try:
+            import exllamav3
+            quant = os.path.join(os.path.dirname(exllamav3.__file__), "exllamav3_ext", "quant")
+            act = _native(quant)
+            if act is not None:
+                from exllamav3.ext import exllamav3_ext as ext
+                log.info("vllm-quantpack: Inkling2 fused EXL3 MoE uses exllamav3's native softcap activation (%d)", act)
+                _mods[key] = _Native(ext, act)
+                return _mods[key]
+        except Exception as e:
+            log.warning("vllm-quantpack: native Inkling2 coop check failed (%s: %s)", type(e).__name__, e)
         try:
             import exllamav3
             from torch.utils.cpp_extension import load as _load
