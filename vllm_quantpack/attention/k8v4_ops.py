@@ -49,6 +49,10 @@ def _store_k8v4(key_ptr, value_ptr, key_cache_ptr, value_cache_ptr, k_scale_cach
                        tl.min(tl.where(odd_mask, v_odd, float("inf"))))
     v_max = tl.maximum(tl.max(tl.where(even_mask, v_even, float("-inf"))),
                        tl.max(tl.where(odd_mask, v_odd, float("-inf"))))
+    # the 4-bit zero point can only describe a range that contains zero: a row of one sign (a BOS row whose energy
+    # sits in the Hadamard coordinate 0) would otherwise be clipped (vLLM #70427, same fix as the int4 cache)
+    v_min = tl.minimum(v_min, 0.0)
+    v_max = tl.maximum(v_max, 0.0)
     v_scale = tl.maximum((v_max - v_min) / 15.0, 1e-6)
     v_zp = tl.clamp(_round(-v_min / v_scale), 0.0, 15.0)
     inv_v = 1.0 / v_scale

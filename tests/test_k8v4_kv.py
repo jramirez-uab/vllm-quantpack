@@ -157,6 +157,30 @@ def test_store_keeps_keys_at_8_bits_and_values_at_4(vllm_int4):
 
 
 @gpu
+@pytest.mark.parametrize("sign", [1.0, -1.0], ids=["all-positive", "all-negative"])
+def test_store_keeps_zero_in_the_value_range_of_one_sign_rows(vllm_int4, sign):
+    """A rotated value row of one sign (e.g. a BOS row whose energy sits in coordinate 0) round-trips at 4 bits.
+
+    The 4-bit zero point only describes ranges that contain zero; without widening the range to zero the row is
+    clipped to (max - min) / 15 * 15 and loses most of its energy (vLLM #70427 for the int4 cache)."""
+    m = vllm_int4
+    assert int4_kv.patch_int4_kv(LOG)
+    n = 64
+    cache = _cache(1)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    rot = sign * (1.0 + 0.5 * torch.rand((n, NKV, HS), generator=g, device="cuda"))
+    v = m.single_rht(rot, inverse=True).to(torch.bfloat16)
+    vr = m.single_rht(v.float()).double()
+    assert ((vr > 0) == (sign > 0)).all()                       # the stored (rotated) rows really have one sign
+    k = torch.randn((n, NKV, HS), generator=g, device="cuda", dtype=torch.bfloat16)
+    slots = torch.arange(n, device="cuda")
+    m.reshape_and_cache_int4(k, v, cache[0], cache[1], slots, k_scale_cache=cache[2], v_scale_cache=cache[3])
+    _, V = _stored(cache, 0, n)
+    v_err = t4._relerr(V, vr)
+    assert v_err < 0.05, f"values {v_err:.3e}"                  # range widened to zero: ~2.5 %; clipped: ~60 %
+
+
+@gpu
 @pytest.mark.parametrize("qlen,n,fa", [(256, 16384, "1"), (256, 16384, "0"), (256, 40000, "1"), (2, 16384, "1"),
                                        (4, 16384, "1"), (3, 16384, "1"), (1, 16384, "1")],
                          ids=["prefill-flashattn", "prefill-triton", "prefill-3-segments", "mtp-decode", "mtp3-decode",
