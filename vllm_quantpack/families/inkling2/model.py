@@ -211,7 +211,7 @@ class Exl3Inkling2Experts(nn.Module):
         sc, g, u, d = self.coop_scratch, self.gate, self.up, self.down
         xh = x.half()
         sel = ids.long()
-        rw = gammas.half()
+        rw = gammas.reshape(T, -1).half()     # vLLM hands the routing weights flat (T*k); the kernel reads rows of k
         out = torch.empty((T, self.hidden_size), dtype=x.dtype, device=x.device)
         for r0 in range(0, T, self.coop_rows):
             r1 = min(T, r0 + self.coop_rows)
