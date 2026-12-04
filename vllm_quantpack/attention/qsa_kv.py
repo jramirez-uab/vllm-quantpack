@@ -130,7 +130,10 @@ def triton_next_pow2(n):
 
 def patch_qsa(logger):
     """Accept --kv-cache-dtype k8v4_per_token_head / int4_per_token_head on Qwen4Exp QSA layers."""
+    from . import k8v4_kv
+    k8v4_kv.register_dtype(logger)   # int4_kv registers it only when its Triton kernel patch applies
     try:
+        import vllm.models.qwen4_exp.nvidia.model  # noqa: F401  (qsa.py imports back into it: load it first)
         from vllm.models.qwen4_exp.common import qsa_indexer as common_indexer
         from vllm.models.qwen4_exp.nvidia import qsa as qm
     except Exception as e:
