@@ -5,8 +5,9 @@ Same selection, paging and online softmax as vLLM's `_qsa_sparse_paged_gqa_split
 - K_BITS 4 (int4_per_token_head): key nibbles with the zero point in the scale's low mantissa bits; the query is split
   into its even and odd dimensions so the packed bytes need no interleave, and the zero point is a score correction.
 - the value is int4 in both formats and is dequantized to fp16 for the PV dot, again as even / odd halves.
-The kernel writes the attention output before the output gate: the cache lives in the randomized-Hadamard domain, so
-the host rotates the output back before gating it. Imported on first use: needs Triton.
+The cache lives in the randomized-Hadamard domain. The kernel rotates the query with the ±1 matrix `rot` (D·H) and the
+output back with `irot` (H·D, then 1/hs) as tensor-core dots, so no host pass is left: with one split it writes the gated
+output, otherwise rotated-back fp32 partials for the stock merge, which gates. Imported on first use: needs Triton.
 """
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import qsa_selected_tokens, qsa_selection_count
 from vllm.triton_utils import tl, triton
@@ -21,7 +22,7 @@ def _scale_and_zero(raw):
 
 @triton.jit(do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"])
 def _qsa_packed_splitk_kernel(
-    q_ptr, k_cache_ptr, v_cache_ptr, k_scale_ptr, v_scale_ptr,
+    q_ptr, k_cache_ptr, v_cache_ptr, k_scale_ptr, v_scale_ptr, rot_ptr, irot_ptr, gate_ptr,
     indices_ptr, positions_ptr, block_table_ptr, token_to_req_ptr,
     partial_output_ptr, partial_lse_ptr, output_ptr,
     softmax_scale,
@@ -30,7 +31,7 @@ def _qsa_packed_splitk_kernel(
     stride_v_block: tl.int64, stride_v_token: tl.int64, stride_v_head: tl.int64,
     stride_ks_block: tl.int64, stride_ks_token: tl.int64, stride_ks_head: tl.int64,
     stride_vs_block: tl.int64, stride_vs_token: tl.int64, stride_vs_head: tl.int64,
-    stride_indices_row, stride_table_req, stride_output_row, stride_output_head,
+    stride_indices_row, stride_table_req, stride_output_row, stride_output_head, stride_gate_row, stride_gate_head,
     num_rows, num_cache_blocks, num_requests,
     TOPK: tl.constexpr, BLOCK_TOPK: tl.constexpr, COMPRESS_RATIO: tl.constexpr,
     PAGE_SIZE: tl.constexpr, PAGE_TABLE_WIDTH: tl.constexpr,
@@ -53,12 +54,27 @@ def _qsa_packed_splitk_kernel(
     first_head = kv_head * GROUP_SIZE
     head_mask = head_offsets[:, None] < GROUP_SIZE
     q_base = q_ptr + row * stride_q_row + (first_head + head_offsets[:, None]) * stride_q_head
+    CHUNK: tl.constexpr = 64
+    chunk_offsets = tl.arange(0, CHUNK)
+    dim_offsets = tl.arange(0, HEAD_DIM)
+    # query · rot: ±1 entries, so bf16 inputs with fp32 accumulation give the host rotation's values
     if K_BITS == 8:
-        dim_offsets = tl.arange(0, HEAD_DIM)
-        query = tl.load(q_base + dim_offsets[None, :], mask=head_mask, other=0.0)
+        q_acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+        for c in tl.static_range(0, HEAD_DIM, CHUNK):
+            q_chunk = tl.load(q_base + c + chunk_offsets[None, :], mask=head_mask, other=0.0)
+            rot = tl.load(rot_ptr + (c + chunk_offsets[:, None]) * HEAD_DIM + dim_offsets[None, :])
+            q_acc = tl.dot(q_chunk, rot, acc=q_acc)
+        query = q_acc.to(tl.bfloat16)
     else:
-        q_even = tl.load(q_base + 2 * half_offsets[None, :], mask=head_mask, other=0.0)
-        q_odd = tl.load(q_base + 2 * half_offsets[None, :] + 1, mask=head_mask, other=0.0)
+        q_even_acc = tl.zeros((BLOCK_M, HALF), dtype=tl.float32)
+        q_odd_acc = tl.zeros((BLOCK_M, HALF), dtype=tl.float32)
+        for c in tl.static_range(0, HEAD_DIM, CHUNK):
+            q_chunk = tl.load(q_base + c + chunk_offsets[None, :], mask=head_mask, other=0.0)
+            rot_rows = rot_ptr + (c + chunk_offsets[:, None]) * HEAD_DIM + 2 * half_offsets[None, :]
+            q_even_acc = tl.dot(q_chunk, tl.load(rot_rows), acc=q_even_acc)
+            q_odd_acc = tl.dot(q_chunk, tl.load(rot_rows + 1), acc=q_odd_acc)
+        q_even = q_even_acc.to(tl.bfloat16)
+        q_odd = q_odd_acc.to(tl.bfloat16)
         q_sum = tl.sum(q_even.to(tl.float32) + q_odd.to(tl.float32), axis=1)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
@@ -120,15 +136,32 @@ def _qsa_packed_splitk_kernel(
     inv_normalizer = 1.0 / tl.maximum(normalizer, 1.0e-20)
     out_even = tl.where(has_values[:, None], acc_even * inv_normalizer[:, None], 0.0)
     out_odd = tl.where(has_values[:, None], acc_odd * inv_normalizer[:, None], 0.0)
-    if NUM_SPLITS == 1:
-        o_base = output_ptr + row * stride_output_row + (first_head + head_offsets[:, None]) * stride_output_head
-        tl.store(o_base + 2 * half_offsets[None, :], out_even.to(output_ptr.dtype.element_ty), mask=head_mask)
-        tl.store(o_base + 2 * half_offsets[None, :] + 1, out_odd.to(output_ptr.dtype.element_ty), mask=head_mask)
-    else:
+    # rotate back: o = attn · irot / hs, the rotated output split in bf16 high and low parts (about 16-bit exact)
+    even_hi = out_even.to(tl.bfloat16)
+    even_lo = (out_even - even_hi.to(tl.float32)).to(tl.bfloat16)
+    odd_hi = out_odd.to(tl.bfloat16)
+    odd_lo = (out_odd - odd_hi.to(tl.float32)).to(tl.bfloat16)
+    partial_row = (split_id * num_rows + row).to(tl.int64)
+    for c in tl.static_range(0, HEAD_DIM, CHUNK):
+        irot_rows = irot_ptr + (2 * half_offsets[:, None]) * HEAD_DIM + c + chunk_offsets[None, :]
+        irot_even = tl.load(irot_rows)
+        irot_odd = tl.load(irot_rows + HEAD_DIM)
+        o = tl.dot(even_hi, irot_even)
+        o = tl.dot(even_lo, irot_even, acc=o)
+        o = tl.dot(odd_hi, irot_odd, acc=o)
+        o = tl.dot(odd_lo, irot_odd, acc=o)
+        o = o * (1.0 / HEAD_DIM)
+        if NUM_SPLITS == 1:
+            # the stock order: bf16 attention output, then the fp32 sigmoid gate
+            gate = tl.load(gate_ptr + row * stride_gate_row + (first_head + head_offsets[:, None]) * stride_gate_head
+                           + c + chunk_offsets[None, :], mask=head_mask, other=0.0).to(tl.float32)
+            gated = o.to(tl.bfloat16).to(tl.float32) * tl.sigmoid(gate)
+            tl.store(output_ptr + row * stride_output_row + (first_head + head_offsets[:, None]) * stride_output_head
+                     + c + chunk_offsets[None, :], gated.to(output_ptr.dtype.element_ty), mask=head_mask)
+        else:
+            tl.store(partial_output_ptr + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None]) * HEAD_DIM
+                     + c + chunk_offsets[None, :], o, mask=head_mask)
+    if NUM_SPLITS > 1:
         partial_lse = tl.where(has_values, max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)), -float("inf"))
-        partial_row = (split_id * num_rows + row).to(tl.int64)
-        p_base = partial_output_ptr + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None]) * HEAD_DIM
-        tl.store(p_base + 2 * half_offsets[None, :], out_even, mask=head_mask)
-        tl.store(p_base + 2 * half_offsets[None, :] + 1, out_odd, mask=head_mask)
         tl.store(partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets, partial_lse,
                  mask=head_offsets < GROUP_SIZE)

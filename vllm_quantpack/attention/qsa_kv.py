@@ -7,8 +7,9 @@ for cell the ones of the Triton backend (k8v4_kv, vLLM's int4_per_token_head), s
     int4: [K hs/2    | K scale f32 | V hs/2 nibbles | V scale f32]  = hs + 8 bytes     (264 at hs 256)
 
 Keys and values are stored in the randomized-Hadamard (RHT) domain. The scores are rotation invariant once the query is
-rotated too (H is unnormalized: H Hᵀ = hs I, hence the 1/hs on the scale); the output comes back rotated, so the host
-rotates it back and applies QSA's output gate, which the stock kernel fuses. The indexer cache is untouched (bf16).
+rotated too (H is unnormalized: H Hᵀ = hs I, hence the 1/hs on the scale); the kernel rotates the query and the output
+itself (±1 matrices, see rotation_matrices) and applies QSA's output gate, as the stock kernel does. The indexer cache is
+untouched (bf16).
 
 Not covered (refused at start): HiSparse, and the fused prepare/write launch (it writes fp8/bf16 rows; QSA falls back to
 the separate writer, as below sm_89 with an fp8 cache). Prefill and decode both take this split-K kernel.
@@ -17,7 +18,7 @@ import torch
 
 NAMES = {"k8v4_per_token_head": 8, "int4_per_token_head": 4}
 SCALE_BYTES = 4
-_GATE_PASS = 30.0      # sigmoid(30) is 1.0 in fp32: lets the stock split-K merge run without gating
+_ROTATIONS = {}
 
 
 def key_bytes(bits, head_size):
@@ -26,6 +27,20 @@ def key_bytes(bits, head_size):
 
 def cell_bytes(bits, head_size):
     return key_bytes(bits, head_size) + head_size // 2 + 2 * SCALE_BYTES
+
+
+def rotation_matrices(head_size, device):
+    """(rot, irot) bf16 with x·rot = single_rht(x) and y·irot = single_rht(y, inverse=True); exact (±1)."""
+    key = (head_size, str(device))
+    if key not in _ROTATIONS:
+        stock = _int4_ops()
+        if stock.largest_power_of_2_divisor(head_size) != head_size:
+            raise ValueError(f"QSA packed KV: head size {head_size} is not a power of two")
+        eye = torch.eye(head_size, device=device)
+        rot = stock.single_rht(eye)                      # row i = rht(e_i)
+        irot = stock.single_rht(eye, inverse=True)            # H·D: the 1/hs is applied in the kernel
+        _ROTATIONS[key] = (rot.to(torch.bfloat16).contiguous(), irot.to(torch.bfloat16).contiguous())
+    return _ROTATIONS[key]
 
 
 def views(kv_cache, bits, head_size):
@@ -81,7 +96,8 @@ def attention(bits, query, kv_cache, indices, block_table, token_to_req, use_pre
     from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import qsa_selection_width
 
     from .qsa_kv_ops import _qsa_packed_splitk_kernel
-    stock = _int4_ops()
+    if query.stride(-1) != 1:
+        query = query.contiguous()
     num_rows, num_heads, head_size = query.shape
     key_cache, value_cache, ks, vs = views(kv_cache, bits, head_size)
     nkv = key_cache.shape[2]
@@ -91,21 +107,23 @@ def attention(bits, query, kv_cache, indices, block_table, token_to_req, use_pre
     block_topk = indices.shape[1]
     width = qsa_selection_width(block_topk, compress_ratio)
     block_n, warps, num_tiles, num_splits = stock_qsa._select_config(num_rows, nkv, use_prefill_config, width, False)
-    q_rot = stock.single_rht(query.float()).to(torch.bfloat16).contiguous()
-    attn = torch.empty_like(q_rot)
+    rot, irot = rotation_matrices(head_size, query.device)
+    out = output.view(num_rows, num_heads, head_size)
+    gate = output_gate.reshape(num_rows, num_heads, head_size)
     if num_splits == 1:
-        partial_output = partial_lse = attn
+        partial_output = partial_lse = out
     else:
-        partial_output = torch.empty((num_splits, *q_rot.shape), dtype=torch.float32, device=q_rot.device)
-        partial_lse = torch.empty((num_splits, num_rows, num_heads), dtype=torch.float32, device=q_rot.device)
+        partial_output = torch.empty((num_splits, num_rows, num_heads, head_size), dtype=torch.float32,
+                                     device=query.device)
+        partial_lse = torch.empty((num_splits, num_rows, num_heads), dtype=torch.float32, device=query.device)
     _qsa_packed_splitk_kernel[(num_rows, nkv, num_splits)](
-        q_rot, key_cache, value_cache, ks, vs, indices, positions, block_table, token_to_req,
-        partial_output, partial_lse, attn, scale / head_size,
-        q_rot.stride(0), q_rot.stride(1),
+        query, key_cache, value_cache, ks, vs, rot, irot, gate, indices, positions, block_table, token_to_req,
+        partial_output, partial_lse, out, scale / head_size,
+        query.stride(0), query.stride(1),
         key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
         value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
         ks.stride(0), ks.stride(1), ks.stride(2), vs.stride(0), vs.stride(1), vs.stride(2),
-        indices.stride(0), block_table.stride(0), attn.stride(0), attn.stride(1),
+        indices.stride(0), block_table.stride(0), out.stride(0), out.stride(1), gate.stride(0), gate.stride(1),
         num_rows, key_cache.shape[0], block_table.shape[0],
         TOPK=width, BLOCK_TOPK=block_topk, COMPRESS_RATIO=compress_ratio,
         PAGE_SIZE=key_cache.shape[1], PAGE_TABLE_WIDTH=block_table.shape[1],
@@ -113,15 +131,10 @@ def attention(bits, query, kv_cache, indices, block_table, token_to_req, use_pre
         NUM_SPLITS=num_splits, NUM_TILES=num_tiles, BLOCK_M=triton_next_pow2(group_size), BLOCK_N=block_n,
         K_BITS=bits, num_warps=warps, num_stages=2)
     if num_splits > 1:
-        gate_pass = torch.full_like(attn, _GATE_PASS)
         stock_qsa._qsa_merge_splitk_kernel[(num_rows, num_heads)](
-            partial_output, partial_lse, attn, gate_pass, attn.stride(0), attn.stride(1),
-            gate_pass.stride(0), gate_pass.stride(1), num_rows,
-            HEAD_DIM=head_size, NUM_QUERY_HEADS=num_heads, NUM_SPLITS=num_splits,
+            partial_output, partial_lse, out, gate, out.stride(0), out.stride(1), gate.stride(0), gate.stride(1),
+            num_rows, HEAD_DIM=head_size, NUM_QUERY_HEADS=num_heads, NUM_SPLITS=num_splits,
             BLOCK_SPLITS=triton_next_pow2(num_splits), num_warps=2, num_stages=1)
-    o = stock.single_rht(attn.float(), inverse=True) / head_size
-    gate = output_gate.reshape(o.shape).float()
-    output.copy_((o.to(torch.bfloat16).float() * torch.sigmoid(gate)).to(output.dtype).view_as(output))
 
 
 def triton_next_pow2(n):
@@ -165,7 +178,9 @@ def patch_qsa(logger):
         impl_init(self, num_heads, head_size, scale, num_kv_heads, "bfloat16", index_group=None)
         self.kv_cache_dtype = kv_cache_dtype
         self._qp_bits = bits
-        _int4_ops().init_rht_signs(head_size, torch.device("cuda", torch.cuda.current_device()))
+        device = torch.device("cuda", torch.cuda.current_device())
+        _int4_ops().init_rht_signs(head_size, device)
+        rotation_matrices(head_size, device)     # built before any CUDA-graph capture
 
     def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
         bits = getattr(self, "_qp_bits", None)
