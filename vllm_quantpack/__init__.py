@@ -54,6 +54,8 @@ def register():
     from .families import flint, inkling2, nemotron, qwen, sensenova, spark
     patch_should_share(logger)
     patch_int4_kv(logger)
+    from .attention.qsa_kv import patch_qsa
+    patch_qsa(logger)
     patch_turboquant_kv(logger)
     qwen.register(logger)
     if flint.register(logger):

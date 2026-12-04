@@ -1,0 +1,232 @@
+"""k8v4_per_token_head and int4_per_token_head main KV caches for Qwen4Exp QSA (sparse) attention.
+
+vLLM's QSA backend takes a bf16, fp8-e4m3 or nvfp4 main cache. This adds the two per-token-head packed formats, cell
+for cell the ones of the Triton backend (k8v4_kv, vLLM's int4_per_token_head), so the same writers fill them:
+
+    k8v4: [K hs int8 | K scale f32 | V hs/2 nibbles | V scale f32]  = 1.5 hs + 8 bytes (392 at hs 256; bf16 1024)
+    int4: [K hs/2    | K scale f32 | V hs/2 nibbles | V scale f32]  = hs + 8 bytes     (264 at hs 256)
+
+Keys and values are stored in the randomized-Hadamard (RHT) domain. The scores are rotation invariant once the query is
+rotated too (H is unnormalized: H Hᵀ = hs I, hence the 1/hs on the scale); the output comes back rotated, so the host
+rotates it back and applies QSA's output gate, which the stock kernel fuses. The indexer cache is untouched (bf16).
+
+Not covered (refused at start): HiSparse, and the fused prepare/write launch (it writes fp8/bf16 rows; QSA falls back to
+the separate writer, as below sm_89 with an fp8 cache). Prefill and decode both take this split-K kernel.
+"""
+import torch
+
+NAMES = {"k8v4_per_token_head": 8, "int4_per_token_head": 4}
+SCALE_BYTES = 4
+_GATE_PASS = 30.0      # sigmoid(30) is 1.0 in fp32: lets the stock split-K merge run without gating
+
+
+def key_bytes(bits, head_size):
+    return head_size if bits == 8 else head_size // 2
+
+
+def cell_bytes(bits, head_size):
+    return key_bytes(bits, head_size) + head_size // 2 + 2 * SCALE_BYTES
+
+
+def views(kv_cache, bits, head_size):
+    """(key, value, key scale, value scale) views of the logical (blocks, KV heads, block size, cell) cache.
+
+    key (blocks, block size, KV heads, kb) int8 or uint8; value (..., hs / 2) uint8; scales (blocks, block size, KV
+    heads) fp32 over the same storage. The cache may be physically NHD: only its strides are used."""
+    nblocks, nkv, block_size, cell = kv_cache.shape
+    kb, vb = key_bytes(bits, head_size), head_size // 2
+    if kv_cache.element_size() != 1 or cell != cell_bytes(bits, head_size):
+        raise ValueError(f"QSA packed KV: cell of {cell} x {kv_cache.element_size()} bytes, expected "
+                         f"{cell_bytes(bits, head_size)} for head size {head_size}")
+    st = kv_cache.stride()
+    if any(s % 4 for s in st[:3]) or kv_cache.storage_offset() % 4 or kb % 4 or vb % 4:
+        raise ValueError(f"QSA packed KV: fp32 scales are not 4-byte aligned (strides {tuple(st)})")
+    t = kv_cache.transpose(1, 2)
+    key = t[..., :kb]
+    key = key.view(torch.int8) if bits == 8 else key.view(torch.uint8)
+    v_at = kb + SCALE_BYTES
+    value = t[..., v_at:v_at + vb].view(torch.uint8)
+    base = torch.tensor([], dtype=torch.float32, device=kv_cache.device).set_(kv_cache.untyped_storage())
+    off = kv_cache.storage_offset() // 4
+
+    def scales(byte_at):
+        return torch.as_strided(base, (nblocks, block_size, nkv), (st[0] // 4, st[2] // 4, st[1] // 4),
+                                off + byte_at // 4)
+
+    return key, value, scales(kb), scales(v_at + vb)
+
+
+def _int4_ops():
+    from vllm.v1.attention.ops import int4_per_token_head
+    return int4_per_token_head
+
+
+def store(bits, key, value, kv_cache, slot_mapping, head_size):
+    """Rotate, quantize and write K/V with the Triton backend's own writers (k8v4_kv / vLLM int4)."""
+    stock = _int4_ops()
+    key_cache, value_cache, ks, vs = views(kv_cache, bits, head_size)
+    if bits == 8:
+        from . import k8v4_kv
+        k8v4_kv.store(stock, key, value, key_cache, value_cache, slot_mapping, k_scale_cache=ks, v_scale_cache=vs)
+    else:
+        # the module attribute: quantpack's int4_kv may have replaced it with its fixed writer
+        stock.reshape_and_cache_int4(key, value, key_cache, value_cache, slot_mapping, k_scale_cache=ks,
+                                     v_scale_cache=vs)
+
+
+def attention(bits, query, kv_cache, indices, block_table, token_to_req, use_prefill_config, output, output_gate,
+              positions, compress_ratio, scale):
+    """Sparse attention of `query` over the selected rows of a packed cache, gated into `output`."""
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as stock_qsa
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import qsa_selection_width
+
+    from .qsa_kv_ops import _qsa_packed_splitk_kernel
+    stock = _int4_ops()
+    num_rows, num_heads, head_size = query.shape
+    key_cache, value_cache, ks, vs = views(kv_cache, bits, head_size)
+    nkv = key_cache.shape[2]
+    if num_heads % nkv or positions is None or compress_ratio <= 0:
+        raise ValueError("QSA packed KV: invalid heads, positions or compress ratio")
+    group_size = num_heads // nkv
+    block_topk = indices.shape[1]
+    width = qsa_selection_width(block_topk, compress_ratio)
+    block_n, warps, num_tiles, num_splits = stock_qsa._select_config(num_rows, nkv, use_prefill_config, width, False)
+    q_rot = stock.single_rht(query.float()).to(torch.bfloat16).contiguous()
+    attn = torch.empty_like(q_rot)
+    if num_splits == 1:
+        partial_output = partial_lse = attn
+    else:
+        partial_output = torch.empty((num_splits, *q_rot.shape), dtype=torch.float32, device=q_rot.device)
+        partial_lse = torch.empty((num_splits, num_rows, num_heads), dtype=torch.float32, device=q_rot.device)
+    _qsa_packed_splitk_kernel[(num_rows, nkv, num_splits)](
+        q_rot, key_cache, value_cache, ks, vs, indices, positions, block_table, token_to_req,
+        partial_output, partial_lse, attn, scale / head_size,
+        q_rot.stride(0), q_rot.stride(1),
+        key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
+        value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
+        ks.stride(0), ks.stride(1), ks.stride(2), vs.stride(0), vs.stride(1), vs.stride(2),
+        indices.stride(0), block_table.stride(0), attn.stride(0), attn.stride(1),
+        num_rows, key_cache.shape[0], block_table.shape[0],
+        TOPK=width, BLOCK_TOPK=block_topk, COMPRESS_RATIO=compress_ratio,
+        PAGE_SIZE=key_cache.shape[1], PAGE_TABLE_WIDTH=block_table.shape[1],
+        GROUP_SIZE=group_size, HEAD_DIM=head_size, NUM_QUERY_HEADS=num_heads,
+        NUM_SPLITS=num_splits, NUM_TILES=num_tiles, BLOCK_M=triton_next_pow2(group_size), BLOCK_N=block_n,
+        K_BITS=bits, num_warps=warps, num_stages=2)
+    if num_splits > 1:
+        gate_pass = torch.full_like(attn, _GATE_PASS)
+        stock_qsa._qsa_merge_splitk_kernel[(num_rows, num_heads)](
+            partial_output, partial_lse, attn, gate_pass, attn.stride(0), attn.stride(1),
+            gate_pass.stride(0), gate_pass.stride(1), num_rows,
+            HEAD_DIM=head_size, NUM_QUERY_HEADS=num_heads, NUM_SPLITS=num_splits,
+            BLOCK_SPLITS=triton_next_pow2(num_splits), num_warps=2, num_stages=1)
+    o = stock.single_rht(attn.float(), inverse=True) / head_size
+    gate = output_gate.reshape(o.shape).float()
+    output.copy_((o.to(torch.bfloat16).float() * torch.sigmoid(gate)).to(output.dtype).view_as(output))
+
+
+def triton_next_pow2(n):
+    return 1 << (int(n) - 1).bit_length()
+
+
+def patch_qsa(logger):
+    """Accept --kv-cache-dtype k8v4_per_token_head / int4_per_token_head on Qwen4Exp QSA layers."""
+    try:
+        from vllm.models.qwen4_exp.common import qsa_indexer as common_indexer
+        from vllm.models.qwen4_exp.nvidia import qsa as qm
+    except Exception as e:
+        logger.info("vllm-quantpack: Qwen4Exp QSA packed KV not available (%s)", e)
+        return False
+    impl_cls, attn_cls = qm.Qwen4ExpQSAImpl, qm.Qwen4ExpQSAAttention
+    if getattr(impl_cls, "_quantpack_packed_kv", False):
+        return True
+    for lst in (qm.Qwen4ExpQSABackend.supported_kv_cache_dtypes,
+                getattr(getattr(common_indexer, "QSAIndexerBackend", None), "supported_kv_cache_dtypes", None)):
+        if isinstance(lst, list):
+            lst.extend(n for n in NAMES if n not in lst)
+    for cls in vars(common_indexer).values():
+        lst = getattr(cls, "supported_kv_cache_dtypes", None) if isinstance(cls, type) else None
+        if isinstance(lst, list) and "fp8" in lst:
+            lst.extend(n for n in NAMES if n not in lst)
+
+    impl_init, impl_update, impl_forward = impl_cls.__init__, impl_cls.do_kv_cache_update, impl_cls.forward
+    attn_init, attn_spec = attn_cls.__init__, attn_cls.get_kv_cache_config
+
+    def __init__(self, num_heads, head_size, scale, num_kv_heads, kv_cache_dtype, index_group=None):
+        bits = NAMES.get(kv_cache_dtype)
+        if bits is None:
+            return impl_init(self, num_heads, head_size, scale, num_kv_heads, kv_cache_dtype, index_group=index_group)
+        if index_group is not None:
+            raise NotImplementedError(f"Qwen4Exp QSA with {kv_cache_dtype} does not support HiSparse")
+        if head_size % 8 or head_size & (head_size - 1):
+            raise NotImplementedError(f"Qwen4Exp QSA with {kv_cache_dtype} needs a power-of-two head size")
+        impl_init(self, num_heads, head_size, scale, num_kv_heads, "bfloat16", index_group=None)
+        self.kv_cache_dtype = kv_cache_dtype
+        self._qp_bits = bits
+        _int4_ops().init_rht_signs(head_size, torch.device("cuda", torch.cuda.current_device()))
+
+    def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+        bits = getattr(self, "_qp_bits", None)
+        if bits is None:
+            return impl_update(self, layer, key, value, kv_cache, slot_mapping)
+        store(bits, key, value, kv_cache, slot_mapping, self.head_size)
+
+    def forward(self, layer, query, kv_cache, attn_metadata, output, *, token_to_req, use_prefill_config,
+                output_gate, block_indices, positions):
+        bits = getattr(self, "_qp_bits", None)
+        if bits is None:
+            return impl_forward(self, layer, query, kv_cache, attn_metadata, output, token_to_req=token_to_req,
+                                use_prefill_config=use_prefill_config, output_gate=output_gate,
+                                block_indices=block_indices, positions=positions)
+        n = attn_metadata.num_actual_tokens
+        if n == 0:
+            return output
+        nd = min(attn_metadata.num_decode_tokens, n)
+        for rows, prefill in ((slice(0, nd), False), (slice(nd, n), True)):
+            if rows.stop > rows.start:
+                attention(bits, query[rows], kv_cache, block_indices[rows], attn_metadata.block_table,
+                          token_to_req[rows], prefill, output[rows], output_gate[rows], positions[rows],
+                          layer.indexer.compress_ratio, self.scale)
+        return output
+
+    def attn__init__(self, *args, vllm_config, prefix="", **kw):
+        cc = vllm_config.cache_config
+        name = cc.cache_dtype
+        if name not in NAMES:
+            return attn_init(self, *args, vllm_config=vllm_config, prefix=prefix, **kw)
+        # the stock gates take bf16 for the build (the indexer cache stays bf16 either way), then the layer switches
+        cc.cache_dtype = "bfloat16"
+        try:
+            attn_init(self, *args, vllm_config=vllm_config, prefix=prefix, **kw)
+        finally:
+            cc.cache_dtype = name
+        if self.kv_cache_dtype != "bfloat16":      # a --kv-cache-dtype-skip-layers layer ("auto"): stays bf16
+            return
+        if self.index_group is not None:
+            raise NotImplementedError(f"Qwen4Exp QSA with {name} does not support HiSparse")
+        self.kv_cache_dtype = name
+        self.kv_cache_torch_dtype = torch.int8 if NAMES[name] == 8 else torch.uint8   # the dtypes the Triton backend uses
+        self.impl = impl_cls(self.num_heads, self.head_dim, self.scaling, self.num_kv_heads, name, index_group=None)
+        self.q_dtype = torch.bfloat16
+        self.flashinfer_qsa_supported = False
+        self.use_fused_qsa_prepare = False
+
+    def get_kv_cache_config(self, vllm_config):
+        bits = NAMES.get(self.kv_cache_dtype)
+        if bits is None:
+            return attn_spec(self, vllm_config)
+        spec = qm.AttentionSpec(
+            block_size=vllm_config.cache_config.block_size, num_kv_heads=self.num_kv_heads,
+            head_size=self.head_dim, head_size_v=self.head_dim, dtype=self.kv_cache_torch_dtype,
+            kv_quant_mode=qm.get_kv_quant_mode(self.kv_cache_dtype), cache_role=qm.SparseCacheRole.SPARSE,
+            topk_buffer_width=self.indexer.output_width, is_index_group_leader=True,
+            state_content_bytes=cell_bytes(bits, self.head_dim))
+        return qm.FullAttentionManager.layer_config(spec)
+
+    impl_cls.__init__ = __init__
+    impl_cls.do_kv_cache_update = do_kv_cache_update
+    impl_cls.forward = forward
+    impl_cls._quantpack_packed_kv = True
+    attn_cls.__init__ = attn__init__
+    attn_cls.get_kv_cache_config = get_kv_cache_config
+    logger.info("vllm-quantpack: Qwen4Exp QSA accepts %s main KV caches", " / ".join(NAMES))
+    return True
