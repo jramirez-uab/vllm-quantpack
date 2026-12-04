@@ -225,6 +225,16 @@ def patch_qsa(logger):
             state_content_bytes=cell_bytes(bits, self.head_dim))
         return qm.FullAttentionManager.layer_config(spec)
 
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as stock_ops
+    stock_warmup = stock_ops.warmup_qsa_sparse_paged_attention
+
+    def warmup_qsa_sparse_paged_attention(kv_cache, *args, **kw):
+        row = kv_cache.shape[-1]
+        if kv_cache.element_size() == 1 and row & (row - 1):   # packed cell (1.5 hs + 8 or hs + 8): not the stock kernel
+            return []
+        return stock_warmup(kv_cache, *args, **kw)
+
+    stock_ops.warmup_qsa_sparse_paged_attention = warmup_qsa_sparse_paged_attention   # imported at call time
     impl_cls.__init__ = __init__
     impl_cls.do_kv_cache_update = do_kv_cache_update
     impl_cls.forward = forward
