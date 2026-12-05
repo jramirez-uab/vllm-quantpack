@@ -117,5 +117,51 @@ g.replay()
 torch.cuda.synchronize()
 same = torch.equal(out, out2)
 print("graph equal:", same)
+from triton.testing import do_bench
+import itertools, os
+SWEEP = os.environ.get("QSA_SWEEP") == "1"   # QSA_SWEEP=1: also sweep the prefill launch configs
+# host-rotation mode must match too
+qsa_kv.HOST_ROTATION_MIN_ROWS = 1
+for name, bits in qsa_kv.NAMES.items():
+    cache = packed(bits); dk, dv = dequant(bits, cache)
+    dq = torch.empty_like(q)
+    stock.qsa_sparse_paged_attention(q, dk, dv, indices, block_table, token_to_req, True, dq, output_gate=gate,
+                                     positions=positions, compress_ratio=cr)
+    out = torch.empty_like(q)
+    qsa_kv.attention(bits, q, cache, indices, block_table, token_to_req, True, out, gate, positions, cr, hs ** -0.5)
+    e = ((out.float() - dq.float()).norm() / dq.float().norm()).item()
+    print(f"{name} host-rotation prefill rel_err={e:.4f}"); res[("host", bits)] = e
+qsa_kv.HOST_ROTATION_MIN_ROWS = None
+reps = 270          # 4050 prefill rows
+qq = q.repeat(reps, 1, 1); gg = gate.repeat(reps, 1, 1); ii = indices.repeat(reps, 1)
+pp = positions.repeat(reps); tt = token_to_req.repeat(reps)
+o1 = torch.empty_like(qq)
+for prefill, rows in ((False, 15), (True, qq.shape[0])):
+    a_, b_ = (q, gate) if not prefill else (qq, gg)
+    i_, p_, t_ = (indices, positions, token_to_req) if not prefill else (ii, pp, tt)
+    oo = torch.empty_like(a_)
+    t_ref = do_bench(lambda: stock.qsa_sparse_paged_attention(a_, kc, vc, i_, block_table, t_, prefill, oo,
+                                                              output_gate=b_, positions=p_, compress_ratio=cr))
+    print(f"bf16 stock rows={rows} prefill={prefill}: {t_ref*1e3:.1f}us")
+    for name, bits in qsa_kv.NAMES.items():
+        c = packed(bits)
+        f = lambda: qsa_kv.attention(bits, a_, c, i_, block_table, t_, prefill, oo, b_, p_, cr, hs ** -0.5)
+        print(f"  {name} tuned for this device: {do_bench(f)*1e3:.1f}us")
+        if not prefill or not SWEEP:
+            continue
+        best = []
+        for host in (False, True):
+            qsa_kv.HOST_ROTATION_MIN_ROWS = 1 if host else 1 << 30
+            for cfg in itertools.product((16, 32, 64), (1, 2, 4, 8), (1, 2, 3)):
+                qsa_kv.PREFILL_CONFIG = cfg
+                try:
+                    t = do_bench(f)
+                except Exception as ex:
+                    continue
+                best.append((t, host, cfg))
+        qsa_kv.PREFILL_CONFIG = None; qsa_kv.HOST_ROTATION_MIN_ROWS = None
+        best.sort()
+        for t, host, cfg in best[:6]:
+            print(f"  {name} host={host} cfg={cfg}: {t*1e3:.1f}us x{t/t_ref:.2f}")
 ok = same and max(res.values()) < 0.02
 print("QSA-KV-TEST", "OK" if ok else "FALLO")

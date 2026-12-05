@@ -19,6 +19,33 @@ import torch
 NAMES = {"k8v4_per_token_head": 8, "int4_per_token_head": 4}
 SCALE_BYTES = 4
 _ROTATIONS = {}
+# (block_n, num_warps, num_stages) of the one-split prefill launch, and from how many rows the rotations run as host
+# GEMMs instead of in the kernel. None = the tuned value for the device below, else the stock table / fused rotations;
+# a value set here overrides the table (the sweep in tests/gpu_qsa_kv.py does).
+PREFILL_CONFIG = None
+HOST_ROTATION_MIN_ROWS = None
+# measured per compute capability and K bits (RTX 3090, 4050 prefill rows): sm_86 k8v4 41.9 -> 18.1 ms, int4
+# 21.1 -> 9.7 ms (stock bf16 QSA 12.0 ms). Other devices keep the stock launch until measured.
+TUNED_PREFILL = {(8, 6): {8: (16, 2, 2), 4: (64, 2, 2)}}
+TUNED_HOST_ROTATION_MIN_ROWS = {(8, 6): 1024}
+_CAPABILITY = {}
+
+
+def _capability(device):
+    key = str(device)
+    if key not in _CAPABILITY:
+        _CAPABILITY[key] = torch.cuda.get_device_capability(device)
+    return _CAPABILITY[key]
+
+
+def prefill_tuning(bits, device):
+    """(prefill launch config or None, host rotation minimum rows) for this device."""
+    cap = _capability(device)
+    cfg = PREFILL_CONFIG if PREFILL_CONFIG is not None else TUNED_PREFILL.get(cap, {}).get(bits)
+    rows = HOST_ROTATION_MIN_ROWS
+    if rows is None:
+        rows = TUNED_HOST_ROTATION_MIN_ROWS.get(cap, 1 << 30)
+    return cfg, rows
 
 
 def key_bytes(bits, head_size):
@@ -95,6 +122,8 @@ def attention(bits, query, kv_cache, indices, block_table, token_to_req, use_pre
     from vllm.models.qwen4_exp.nvidia.ops import qsa as stock_qsa
     from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import qsa_selection_width
 
+    from vllm.triton_utils import triton
+
     from .qsa_kv_ops import _qsa_packed_splitk_kernel
     if query.stride(-1) != 1:
         query = query.contiguous()
@@ -110,26 +139,41 @@ def attention(bits, query, kv_cache, indices, block_table, token_to_req, use_pre
     rot, irot = rotation_matrices(head_size, query.device)
     out = output.view(num_rows, num_heads, head_size)
     gate = output_gate.reshape(num_rows, num_heads, head_size)
+    stages = 2
+    prefill_cfg, host_rows = prefill_tuning(bits, query.device)
+    if use_prefill_config and num_splits == 1 and prefill_cfg is not None:
+        block_n, warps, stages = prefill_cfg
+        num_tiles = triton.cdiv(width, block_n)
+    fused = not (num_splits == 1 and num_rows >= host_rows)
+    if fused:
+        q_in, attn = query, out
+    else:
+        q_in = (query.reshape(-1, head_size) @ rot).view_as(query)
+        attn = torch.empty_like(q_in)
     if num_splits == 1:
-        partial_output = partial_lse = out
+        partial_output = partial_lse = attn
     else:
         partial_output = torch.empty((num_splits, num_rows, num_heads, head_size), dtype=torch.float32,
                                      device=query.device)
         partial_lse = torch.empty((num_splits, num_rows, num_heads), dtype=torch.float32, device=query.device)
     _qsa_packed_splitk_kernel[(num_rows, nkv, num_splits)](
-        query, key_cache, value_cache, ks, vs, rot, irot, gate, indices, positions, block_table, token_to_req,
-        partial_output, partial_lse, out, scale / head_size,
-        query.stride(0), query.stride(1),
+        q_in, key_cache, value_cache, ks, vs, rot, irot, gate, indices, positions, block_table, token_to_req,
+        partial_output, partial_lse, attn, scale / head_size,
+        q_in.stride(0), q_in.stride(1),
         key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
         value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
         ks.stride(0), ks.stride(1), ks.stride(2), vs.stride(0), vs.stride(1), vs.stride(2),
-        indices.stride(0), block_table.stride(0), out.stride(0), out.stride(1), gate.stride(0), gate.stride(1),
+        indices.stride(0), block_table.stride(0), attn.stride(0), attn.stride(1), gate.stride(0), gate.stride(1),
         num_rows, key_cache.shape[0], block_table.shape[0],
         TOPK=width, BLOCK_TOPK=block_topk, COMPRESS_RATIO=compress_ratio,
         PAGE_SIZE=key_cache.shape[1], PAGE_TABLE_WIDTH=block_table.shape[1],
         GROUP_SIZE=group_size, HEAD_DIM=head_size, NUM_QUERY_HEADS=num_heads,
         NUM_SPLITS=num_splits, NUM_TILES=num_tiles, BLOCK_M=triton_next_pow2(group_size), BLOCK_N=block_n,
-        K_BITS=bits, num_warps=warps, num_stages=2)
+        K_BITS=bits, FUSED_ROT=fused, num_warps=warps, num_stages=stages)
+    if not fused:
+        o = (attn.reshape(-1, head_size) @ irot).float() * (1.0 / head_size)
+        out.copy_((o.to(torch.bfloat16).float() * torch.sigmoid(gate.reshape(o.shape).float())).view_as(out))
+        return
     if num_splits > 1:
         stock_qsa._qsa_merge_splitk_kernel[(num_rows, num_heads)](
             partial_output, partial_lse, out, gate, out.stride(0), out.stride(1), gate.stride(0), gate.stride(1),

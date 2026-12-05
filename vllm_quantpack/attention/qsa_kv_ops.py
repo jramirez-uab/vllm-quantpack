@@ -37,7 +37,7 @@ def _qsa_packed_splitk_kernel(
     PAGE_SIZE: tl.constexpr, PAGE_TABLE_WIDTH: tl.constexpr,
     GROUP_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr, NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr, NUM_TILES: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-    K_BITS: tl.constexpr,
+    K_BITS: tl.constexpr, FUSED_ROT: tl.constexpr,
 ) -> None:
     HALF: tl.constexpr = HEAD_DIM // 2
     row = tl.program_id(0)
@@ -57,8 +57,16 @@ def _qsa_packed_splitk_kernel(
     CHUNK: tl.constexpr = 64
     chunk_offsets = tl.arange(0, CHUNK)
     dim_offsets = tl.arange(0, HEAD_DIM)
-    # query · rot: ±1 entries, so bf16 inputs with fp32 accumulation give the host rotation's values
-    if K_BITS == 8:
+    if not FUSED_ROT:
+        # the host already rotated the query (one GEMM over all the rows)
+        if K_BITS == 8:
+            query = tl.load(q_base + dim_offsets[None, :], mask=head_mask, other=0.0)
+        else:
+            q_even = tl.load(q_base + 2 * half_offsets[None, :], mask=head_mask, other=0.0)
+            q_odd = tl.load(q_base + 2 * half_offsets[None, :] + 1, mask=head_mask, other=0.0)
+            q_sum = tl.sum(q_even.to(tl.float32) + q_odd.to(tl.float32), axis=1)
+    elif K_BITS == 8:
+        # query · rot: ±1 entries, so bf16 inputs with fp32 accumulation give the host rotation's values
         q_acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
         for c in tl.static_range(0, HEAD_DIM, CHUNK):
             q_chunk = tl.load(q_base + c + chunk_offsets[None, :], mask=head_mask, other=0.0)
@@ -81,6 +89,7 @@ def _qsa_packed_splitk_kernel(
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc_even = tl.zeros((BLOCK_M, HALF), dtype=tl.float32)
     acc_odd = tl.zeros((BLOCK_M, HALF), dtype=tl.float32)
+    zero_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
     score_scale = softmax_scale * 1.4426950408889634
     tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
 
@@ -118,49 +127,57 @@ def _qsa_packed_splitk_kernel(
         v_scale, v_zero = _scale_and_zero(v_scale_raw)
         v_packed = tl.load(v_cache_ptr + safe_page[:, None] * stride_v_block + page_offset[:, None] * stride_v_token
                            + kv_head * stride_v_head + half_offsets[None, :], mask=valid[:, None], other=0)
-        v_even = (((v_packed & 0xF).to(tl.float32) - v_zero[:, None]) * v_scale[:, None]).to(tl.float16)
-        v_odd = ((((v_packed >> 4) & 0xF).to(tl.float32) - v_zero[:, None]) * v_scale[:, None]).to(tl.float16)
+        # nibbles are exact in fp16; the value scale goes on the probabilities and the zero point is a row correction
+        v_even = (v_packed & 0xF).to(tl.float16)
+        v_odd = ((v_packed >> 4) & 0xF).to(tl.float16)
 
         scores *= score_scale
         scores = tl.where(valid[None, :], scores, -1.0e20)
         next_max = tl.maximum(max_value, tl.max(scores, axis=1))
         alpha = tl.math.exp2(max_value - next_max)
         probabilities = tl.where(valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0)
-        p16 = probabilities.to(tl.float16)
-        acc_even = tl.dot(p16, v_even, acc=acc_even * alpha[:, None])
-        acc_odd = tl.dot(p16, v_odd, acc=acc_odd * alpha[:, None])
+        p_scaled = (probabilities * v_scale[None, :]).to(tl.float16)
+        acc_even = tl.dot(p_scaled, v_even, acc=acc_even * alpha[:, None])
+        acc_odd = tl.dot(p_scaled, v_odd, acc=acc_odd * alpha[:, None])
+        zero_acc = zero_acc * alpha + tl.sum(p_scaled.to(tl.float32) * v_zero[None, :], axis=1)
         normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
         max_value = next_max
 
     has_values = normalizer > 0
     inv_normalizer = 1.0 / tl.maximum(normalizer, 1.0e-20)
-    out_even = tl.where(has_values[:, None], acc_even * inv_normalizer[:, None], 0.0)
-    out_odd = tl.where(has_values[:, None], acc_odd * inv_normalizer[:, None], 0.0)
-    # rotate back: o = attn · irot / hs, the rotated output split in bf16 high and low parts (about 16-bit exact)
-    even_hi = out_even.to(tl.bfloat16)
-    even_lo = (out_even - even_hi.to(tl.float32)).to(tl.bfloat16)
-    odd_hi = out_odd.to(tl.bfloat16)
-    odd_lo = (out_odd - odd_hi.to(tl.float32)).to(tl.bfloat16)
+    out_even = tl.where(has_values[:, None], (acc_even - zero_acc[:, None]) * inv_normalizer[:, None], 0.0)
+    out_odd = tl.where(has_values[:, None], (acc_odd - zero_acc[:, None]) * inv_normalizer[:, None], 0.0)
     partial_row = (split_id * num_rows + row).to(tl.int64)
-    for c in tl.static_range(0, HEAD_DIM, CHUNK):
-        irot_rows = irot_ptr + (2 * half_offsets[:, None]) * HEAD_DIM + c + chunk_offsets[None, :]
-        irot_even = tl.load(irot_rows)
-        irot_odd = tl.load(irot_rows + HEAD_DIM)
-        o = tl.dot(even_hi, irot_even)
-        o = tl.dot(even_lo, irot_even, acc=o)
-        o = tl.dot(odd_hi, irot_odd, acc=o)
-        o = tl.dot(odd_lo, irot_odd, acc=o)
-        o = o * (1.0 / HEAD_DIM)
-        if NUM_SPLITS == 1:
-            # the stock order: bf16 attention output, then the fp32 sigmoid gate
-            gate = tl.load(gate_ptr + row * stride_gate_row + (first_head + head_offsets[:, None]) * stride_gate_head
-                           + c + chunk_offsets[None, :], mask=head_mask, other=0.0).to(tl.float32)
-            gated = o.to(tl.bfloat16).to(tl.float32) * tl.sigmoid(gate)
-            tl.store(output_ptr + row * stride_output_row + (first_head + head_offsets[:, None]) * stride_output_head
-                     + c + chunk_offsets[None, :], gated.to(output_ptr.dtype.element_ty), mask=head_mask)
-        else:
-            tl.store(partial_output_ptr + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None]) * HEAD_DIM
-                     + c + chunk_offsets[None, :], o, mask=head_mask)
+    if not FUSED_ROT:
+        # one split only: the rotated output, rotated back and gated by the host
+        o_base = output_ptr + row * stride_output_row + (first_head + head_offsets[:, None]) * stride_output_head
+        tl.store(o_base + 2 * half_offsets[None, :], out_even.to(output_ptr.dtype.element_ty), mask=head_mask)
+        tl.store(o_base + 2 * half_offsets[None, :] + 1, out_odd.to(output_ptr.dtype.element_ty), mask=head_mask)
+    else:
+        # rotate back: o = attn · irot / hs, the rotated output split in bf16 high and low parts (about 16-bit exact)
+        even_hi = out_even.to(tl.bfloat16)
+        even_lo = (out_even - even_hi.to(tl.float32)).to(tl.bfloat16)
+        odd_hi = out_odd.to(tl.bfloat16)
+        odd_lo = (out_odd - odd_hi.to(tl.float32)).to(tl.bfloat16)
+        for c in tl.static_range(0, HEAD_DIM, CHUNK):
+            irot_rows = irot_ptr + (2 * half_offsets[:, None]) * HEAD_DIM + c + chunk_offsets[None, :]
+            irot_even = tl.load(irot_rows)
+            irot_odd = tl.load(irot_rows + HEAD_DIM)
+            o = tl.dot(even_hi, irot_even)
+            o = tl.dot(even_lo, irot_even, acc=o)
+            o = tl.dot(odd_hi, irot_odd, acc=o)
+            o = tl.dot(odd_lo, irot_odd, acc=o)
+            o = o * (1.0 / HEAD_DIM)
+            if NUM_SPLITS == 1:
+                # the stock order: bf16 attention output, then the fp32 sigmoid gate
+                gate = tl.load(gate_ptr + row * stride_gate_row + (first_head + head_offsets[:, None]) * stride_gate_head
+                               + c + chunk_offsets[None, :], mask=head_mask, other=0.0).to(tl.float32)
+                gated = o.to(tl.bfloat16).to(tl.float32) * tl.sigmoid(gate)
+                tl.store(output_ptr + row * stride_output_row + (first_head + head_offsets[:, None]) * stride_output_head
+                         + c + chunk_offsets[None, :], gated.to(output_ptr.dtype.element_ty), mask=head_mask)
+            else:
+                tl.store(partial_output_ptr + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None]) * HEAD_DIM
+                         + c + chunk_offsets[None, :], o, mask=head_mask)
     if NUM_SPLITS > 1:
         partial_lse = tl.where(has_values, max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)), -float("inf"))
         tl.store(partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets, partial_lse,
