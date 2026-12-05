@@ -33,6 +33,14 @@ model-family fixes they need, in stock vLLM: no patch to vLLM, no per-model plug
   speculative decoding and on GPUs below sm_89: see [TurboQuant KV cache](#turboquant-kv-cache).
 - A KV cache with int8 keys and int4 values (`--kv-cache-dtype k8v4_per_token_head`): closer to fp8 in quality than
   int4, 1.3 times the tokens of fp8 in the same memory, at int4 speed: see [k8v4 KV cache](#k8v4-kv-cache).
+- Qwen4 (`Qwen4MoeForConditionalGeneration`, vLLM main with PR #71659): `k8v4_per_token_head` and
+  `int4_per_token_head` as the main KV cache of its QSA sparse attention (392 and 264 bytes per token and KV head at
+  head size 256, against 1024 in bf16), with a split-K Triton kernel that reads the packed cache directly. Prefill
+  launch settings are tuned per GPU for sm_86 and sm_89; other GPUs keep vLLM's settings.
+- `tools/exl3_ngram_bf16.py`: exllamav3 1.7 stores the Qwen4 n-gram (PLE) table in its own quantized format, which
+  vLLM cannot read. The tool builds a directory that vLLM loads: the EXL3 weights plus the source BF16 n-gram tensors
+  (linked, not copied, when they sit in files of their own) and a matching index. With service-ple the table is then
+  served remotely.
 
 ## int4 KV cache
 
@@ -201,6 +209,8 @@ environment, uninstall it, or load only this plugin with `VLLM_PLUGINS=quantpack
 | Nemotron-3.5-Super-VL (gateless ReLU² MoE, MTP, vision) | served (2.25 bpw, one 96 GB GPU) |
 | SenseNova Loop (EXL3, vision, MTP) | served on stock vLLM 0.34.0: 262,144 tokens, 2 sessions in 24 GB with `k8v4_per_token_head`; logits identical to the patched PR build (same top-1 agreement and mean \|dlogprob\| on the reference prompt) |
 | Inkling 2 (EXL3, vision, DSpark MTP) | served on the vLLM nightly above (A40 and RTX 3090): 262,144 tokens with `k8v4_per_token_head` and MTP 7; logits match the patched nightly build (top-1 2870/2873, mean \|dlogprob\| 0.006) |
+| Qwen4 QSA with `k8v4_per_token_head` / `int4_per_token_head` | kernel checked against a dequantized reference (relative error 0.0074, both formats) on an RTX 3090 and an L40S; Qwen4-35B-A3B GPTQ served on an L40S with k8v4, MTP 1 and 524,288 tokens: 8-fact needle 8 of 8, prefill 6774 / 6413 / 5976 tokens/s and decode 102 / 98 / 97 tokens/s at 16k / 128k / 491k (sm_89 tuning came after this run) |
+| Qwen4 EXL3 (exllamav3 1.7) | a small test Qwen4 in EXL3 3.0 loads with `tools/exl3_ngram_bf16.py`, also with MTP 1, `k8v4_per_token_head` and the table through service-ple: prompt logprobs match the BF16 model (KL 0.0003); the 35B-A3B is being tested |
 | Every published JRamirez-UAB checkpoint | each served with its card's Quick start command on a clean vLLM 0.31 + exllamav3 1.5.1 install: text, image and tool call answered |
 
 ## Credits
