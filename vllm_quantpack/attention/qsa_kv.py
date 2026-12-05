@@ -26,8 +26,8 @@ PREFILL_CONFIG = None
 HOST_ROTATION_MIN_ROWS = None
 # measured per compute capability and K bits (RTX 3090, 4050 prefill rows): sm_86 k8v4 41.9 -> 18.1 ms, int4
 # 21.1 -> 9.7 ms (stock bf16 QSA 12.0 ms). Other devices keep the stock launch until measured.
-TUNED_PREFILL = {(8, 6): {8: (16, 2, 2), 4: (64, 2, 2)}}
-TUNED_HOST_ROTATION_MIN_ROWS = {(8, 6): 1024}
+TUNED_PREFILL = {(8, 6): {8: (16, 2, 2), 4: (64, 2, 2)}, (8, 9): {8: (64, 2, 2), 4: (64, 2, 2)}}
+TUNED_HOST_ROTATION_MIN_ROWS = {(8, 6): 1024, (8, 9): 1024}
 _CAPABILITY = {}
 
 
