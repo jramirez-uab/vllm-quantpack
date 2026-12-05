@@ -77,7 +77,9 @@ def test_dtype_is_registered_and_sized(vllm_int4):
     from dataclasses import replace
     from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
     from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode, get_kv_quant_mode
+    from vllm.v1 import kv_cache_interface as kci
+    from vllm.v1.kv_cache_interface import KVQuantMode, get_kv_quant_mode
+    FullAttentionSpec = getattr(kci, "FullAttentionSpec", None) or kci.AttentionSpec   # merged upstream after 0.34
 
     assert int4_kv.patch_int4_kv(LOG)
     assert cache_config.is_known_kv_cache_dtype(k8v4_kv.NAME)
