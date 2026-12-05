@@ -242,8 +242,10 @@ class _Experts:
     # Prefill: experts with more than fused_rows rows go through exllamav3's batched reconstruct tier (dequantize the
     # group's weights to fp16 once, ragged fp16 GEMMs) instead of being cut into virtual experts that decode their weights
     # again per chunk. Costs one host sync per MoE layer and the tier's scratch (EXL3_MOE_RECON_MB). RTX 3090, 8192 rows:
-    # -11 % with skewed routing, even with uniform routing, slower below ~4096 rows. 0 (default) keeps the virtual path.
-    RECON = os.environ.get("VLLM_QUANTPACK_MOE_RECON", "0") != "0"
+    # -11 % with skewed routing, even with uniform routing, slower below ~4096 rows; whole Qwen4-35B-A3B YAQA 3.0 on a 3090
+    # with 8192-token chunks: +3 % prefill, same KLD and free VRAM. VLLM_QUANTPACK_MOE_RECON is the minimum chunk size
+    # (rows) that takes it: 4096 by default, 1 for every chunk past the fused tier, 0 keeps the virtual path.
+    RECON = int(os.environ.get("VLLM_QUANTPACK_MOE_RECON", "4096") or 0)
 
     def _recon_layer(self):
         r = getattr(self, "_recon", None)
@@ -318,7 +320,7 @@ class _Experts:
             # nothing read on the CPU, so this path can be captured in a CUDA graph.
             self.fused(y, out, count, tok_sorted, w_sorted, -1, 1, self.fused_rows)
             return out
-        if self.RECON and not self.gateless and self._recon_layer():
+        if self.RECON and T >= self.RECON and not self.gateless and self._recon_layer():
             del out
             out1 = torch.zeros((T + 1, self.H), dtype=torch.float, device=x.device)
             self.fused_recon(y, out1, count, tok_sorted, w_sorted, T)

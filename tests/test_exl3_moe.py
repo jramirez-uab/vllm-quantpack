@@ -96,14 +96,31 @@ def test_batched_reconstruct_matches_virtual_path(experts, T, monkeypatch):
         pytest.skip("gateless layers keep the virtual path")
     x = torch.randn((T, ex.H), device="cuda", dtype=torch.bfloat16) * 0.5
     ids, w = _routing(ex, T, 8, T + 1)
+    monkeypatch.setattr(type(ex), "RECON", 0)
     ref = ex._sum(x, ids, w)
-    monkeypatch.setattr(type(ex), "RECON", True)
+    monkeypatch.setattr(type(ex), "RECON", 1)
     if not ex._recon_layer():
         pytest.skip("exllamav3 without moe_batch_recon")
     out = ex._sum(x, ids, w)
     err = ((out - ref).norm() / ref.norm()).item()
     # the tier folds the Hadamards into fp16 weights: ~2-3e-3 measured (RTX 3090, 2048-8192 rows)
     assert err < 1e-2, f"relative error {err:.2e}"
+
+
+@gpu
+def test_reconstruct_threshold_keeps_small_chunks_on_virtual_path(experts, monkeypatch):
+    """The default VLLM_QUANTPACK_MOE_RECON=4096 is a minimum chunk size: smaller prefill chunks keep the virtual path."""
+    ex = experts
+    T = 2048
+    x = torch.randn((T, ex.H), device="cuda", dtype=torch.bfloat16) * 0.5
+    ids, w = _routing(ex, T, 8, 7)
+
+    def no_recon(*a, **k):
+        raise AssertionError("a chunk below the threshold went through the reconstruct tier")
+
+    monkeypatch.setattr(ex, "fused_recon", no_recon)
+    monkeypatch.setattr(type(ex), "RECON", 4096)
+    ex._sum(x, ids, w)
 
 
 @gpu
