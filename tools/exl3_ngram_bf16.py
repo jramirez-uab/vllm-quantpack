@@ -37,6 +37,15 @@ def link(src, dst):
 
 
 def main(src, exl3, out):
+    real = {os.path.realpath(d) for d in (src, exl3)}
+    if os.path.realpath(out) in real:
+        sys.exit("OUT_DIR must differ from SOURCE_DIR and EXL3_DIR (the files there would be replaced by links)")
+    exl3_names = set(os.listdir(exl3))
+    for path in glob.glob(os.path.join(src, "*.safetensors")):
+        h = header(path)[0]
+        keys = [k for k in h if k != "__metadata__"]
+        if keys and all(KEY in k for k in keys) and os.path.basename(path) in exl3_names:
+            sys.exit(f"{os.path.basename(path)} exists in both checkpoints")
     os.makedirs(out, exist_ok=True)
     weight_map = {}
     for f in sorted(os.listdir(exl3)):
@@ -57,9 +66,7 @@ def main(src, exl3, out):
         if not ngram:
             continue
         name = os.path.basename(path)
-        if len(ngram) == len(keys):  # the file holds n-gram tensors only: link it
-            if name in weight_map.values():
-                sys.exit(f"{name} exists in both checkpoints")
+        if len(ngram) == len(keys):  # the file holds n-gram tensors only: link it (name clashes refused above)
             link(path, os.path.join(out, name))
             weight_map.update({k: name for k in ngram})
             linked += 1
