@@ -81,3 +81,30 @@ def test_virtual_experts_match_per_expert_path(experts, T, monkeypatch):
     # differ by 1.1-1.7e-3 measured on both checkpoints (summation order of the bf16 products), so 5e-3 there.
     tol = 1e-5 if T == 300 else 5e-3
     assert err < tol, f"relative error {err:.2e}"
+
+
+@gpu
+@pytest.mark.parametrize("T", [1, 2, 3, 8, 9, 16])
+def test_coop_decode_matches_generic_kernel(experts, T):
+    """Decode steps (T <= COOP_TOKENS) use exllamav3's fused exl3_moe_coop; it must match exl3_moe without CPU sync."""
+    ex = experts
+    if not ex.coop:
+        pytest.skip("exl3_moe_coop not available for this layer")
+    x = torch.randn((T, ex.H), device="cuda", dtype=torch.bfloat16) * 0.5
+    ids, w = _routing(ex, T, 8, 100 + T)
+    if T >= 3:
+        ids[1, -1] = -1                                   # padding slot contributes nothing
+    ex.coop = False
+    try:
+        ref = ex._sum(x, ids, w)
+    finally:
+        ex.coop = True
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        out = ex._sum(x, ids, w)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    err = ((out - ref).norm() / ref.norm()).item()
+    # Different kernels, both fp16 with fp32 sums: 1.5-1.9e-3 measured on Qwen4-35B-A3B EXL3 3.00
+    assert err < 5e-3, f"relative error {err:.2e}"

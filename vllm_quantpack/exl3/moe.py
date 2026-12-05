@@ -5,6 +5,10 @@ every expert separately (`mlp.experts.E.{gate,up,down}_proj.{trellis,suh,svh,mcg
 all experts of a layer, so they are stacked into one tensor per projection and passed to the fused exllamav3 kernel
 through the pointer tables it expects:
 
+  * decode steps of up to VLLM_QUANTPACK_MOE_COOP_TOKENS tokens (default 16, 0 = off): exllamav3's fused decode MoE
+    `ext.exl3_moe_coop` (8 rows per launch, two launches per layer), when the layer qualifies (SiLU, same K for gate
+    and up, integer bitrates, dimensions multiple of 128). ~3.4x faster than exl3_moe at 1-2 tokens; Qwen4-35B-A3B
+    EXL3 3.00 on an RTX 3090 decodes 98 -> 124 tok/s. CUDA-graph capturable;
   * few assignments (decode, MTP verification; T <= kernel rows): everything runs in `ext.exl3_moe`, with no CPU
     synchronisation -> capturable in CUDA graphs;
   * prefill (default, VLLM_QUANTPACK_MOE_VIRTUAL=1): every expert is cut on the GPU into "virtual experts" of at most
@@ -126,6 +130,53 @@ class _Experts:
         self.tsu = _buffer(device, "tsu", (C, R, self.H), torch.half)
         self.tig = _buffer(device, "tig", (C, R, self.I), torch.half)
         self.tiu = _buffer(device, "tiu", (C, R, self.I), torch.half)
+        self.coop = self._coop_ok(ext)
+
+    # Decode steps of up to this many tokens use exllamav3's fused decode MoE (ext.exl3_moe_coop, 8 rows per
+    # launch, two launches per layer) instead of the generic exl3_moe kernel; 0 disables it
+    COOP_TOKENS = int(os.environ.get("VLLM_QUANTPACK_MOE_COOP_TOKENS", "16"))
+    COOP_ROWS = 8
+
+    def _coop_ok(self, ext):
+        g, u, d = self.gate, self.up, self.down
+        if (self.COOP_TOKENS <= 0 or self.gateless or not hasattr(ext, "exl3_moe_coop")
+                or g.K != u.K or any(not isinstance(k, int) for k in (g.K, d.K))
+                or any(n % 128 for n in (g.ic, g.oc, d.oc))):
+            return False
+        dev = g.trellis.device
+        slots = self.COOP_ROWS * 16               # room for top-k up to 16
+        smax = 4 * slots
+        self.c_had_g = _buffer(dev, "c_had_g", (slots, g.ic), torch.half)
+        self.c_had_u = _buffer(dev, "c_had_u", (slots, g.ic), torch.half)
+        self.c_gu_g = _buffer(dev, "c_gu_g", (smax, 1, g.oc), torch.float)
+        self.c_gu_u = _buffer(dev, "c_gu_u", (smax, 1, g.oc), torch.float)
+        self.c_act = _buffer(dev, "c_act", (smax, 1, g.oc), torch.half)
+        self.c_dout = _buffer(dev, "c_dout", (smax, 1, d.oc), torch.float)
+        self.c_out = _buffer(dev, "c_out", (self.COOP_ROWS, d.oc), torch.float)
+        n = smax * (g.oc // 128) + self.COOP_ROWS * (d.oc // 128) + 2 * smax + 3
+        self.c_ctr = _buffer(dev, "c_ctr", (n,), torch.int)
+        self.c_ctr.zero_()
+        return True
+
+    def coop_sum(self, x, topk_ids, topk_weights):
+        from exllamav3.ext import exllamav3_ext as ext
+        T = topk_ids.shape[0]
+        g, u, d = self.gate, self.up, self.down
+        xh = x.half()
+        sel = topk_ids.long()
+        rw = topk_weights.reshape(T, -1).half()
+        out = torch.empty((T, self.H), dtype=torch.float, device=x.device)
+        for r0 in range(0, T, self.COOP_ROWS):
+            r1 = min(T, r0 + self.COOP_ROWS)
+            ext.exl3_moe_coop(xh[r0:r1], sel[r0:r1], rw[r0:r1], 0, self.E, g.ic,
+                              g.p_trellis, g.p_suh, g.p_svh, u.p_trellis, u.p_suh, u.p_svh,
+                              d.p_trellis, d.p_suh, d.p_svh, None, None, None,
+                              float(g.K), float(u.K), float(d.K), g.mcg, g.mul1,
+                              0, 0.0, 0.0, True,
+                              self.c_had_g, self.c_had_u, self.c_gu_g, self.c_gu_u, self.c_act, self.c_dout,
+                              self.c_ctr, self.c_out, None, None)
+            out[r0:r1] = self.c_out[:r1 - r0, :self.H]
+        return out
 
     def fused(self, y, out, count, tok_sorted, w_sorted, num_active, lo, hi):
         from exllamav3.ext import exllamav3_ext as ext
@@ -170,6 +221,8 @@ class _Experts:
 
     def _sum(self, x, topk_ids, topk_weights):
         T, k = topk_ids.shape
+        if self.coop and T <= self.COOP_TOKENS and k <= 16:
+            return self.coop_sum(x, topk_ids, topk_weights)
         y = x.half()
         if not y.is_contiguous():
             y = y.contiguous()
