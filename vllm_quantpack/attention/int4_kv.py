@@ -115,10 +115,14 @@ LAUNCH_EDITS = (
      "        BLOCK_Q = BLOCK_M // num_queries_per_kv\n"
      "        total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs\n"
      "        TILE_SIZE_PREFILL = _QP_PREFILL_TILES[1]\n"
-     "        launch_kw = {'num_warps': _QP_PREFILL_TILES[2], 'num_stages': _QP_PREFILL_TILES[3]}\n"
+     # Head 512 (Gemma 4 global layers): two stages overflow the 100 KB of shared memory of sm_86 with vLLM's aligned
+     # K/V loads (after 0.34); one stage fits.
+     "        launch_kw = {'num_warps': _QP_PREFILL_TILES[2],\n"
+     "                     'num_stages': 1 if q.shape[-1] > 256 else _QP_PREFILL_TILES[3]}\n"
      "    grid: tuple[Any, ...]\n"),
     ("_attn_packed[grid](", "_attn_packed_qp[grid]("),
-    ("PACKING_FACTOR=packing_factor,\n    )", "PACKING_FACTOR=packing_factor,\n        **launch_kw,\n    )"),
+    # Not anchored on the closing parenthesis: newer vLLM passes more arguments after PACKING_FACTOR (K/V alignment).
+    ("PACKING_FACTOR=packing_factor,\n", "PACKING_FACTOR=packing_factor,\n        **launch_kw,\n"),
 )
 
 
