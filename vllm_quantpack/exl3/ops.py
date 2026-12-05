@@ -16,6 +16,13 @@ from torch import Tensor
 # exllamav3's own dispatch point (exl3.py: AUTO_RECONSTRUCT_THRESHOLD). At or below it the fused kernel reads the packed
 # trellis directly; above it, rebuilding the weight once and handing it to cuBLAS is cheaper than one fused GEMM per row.
 GEMM_MAX_ROWS = int(os.environ.get("QUANTPACK_EXL3_GEMM_MAX_ROWS", os.environ.get("ORCA_EXL3_GEMM_MAX_ROWS", "144")))
+# INT8 prefill above GEMM_MAX_ROWS for mul1 tensors up to INT8_PREFILL_MAX_K bits; off (=0), the fp16 reconstruct +
+# hgemm path below is used. On by default with max K 6 (exllamav3's own default is 5). Qwen4-35B-A3B 3.00 bpw on a
+# 3090: prefill +14 % (71k tokens: 3928 -> 4447 tok/s), vision encoder (K6) -13 % time on 8 images, +220 MiB free VRAM,
+# KLD 0.0187 -> 0.0202; vision battery 71/75 vs 74/75 for fp16, OCR answers unchanged.
+INT8_PREFILL = os.environ.get("VLLM_QUANTPACK_EXL3_INT8_PREFILL", "1") != "0"
+INT8_PREFILL_MAX_K = float(os.environ.get("EXL3_INT8_PREFILL_MAX_K", "6"))
+INT8_SLICE_N = int(os.environ.get("EXL3_INT8_SLICE_N", "32768"))
 
 
 @torch.library.custom_op("quantpack::exl3_gemm", mutates_args=())
@@ -31,6 +38,28 @@ def exl3_gemm(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
     if rows <= GEMM_MAX_ROWS:
         # (A, trellis, C, suh, A_had_scratch, svh, kernel, mcg, mul1, acc_mode); kernel -1 lets the extension choose.
         ext.exl3_gemm(x, trellis, y, suh, torch.empty_like(x), svh, -1, mcg, mul1, 0)
+    elif INT8_PREFILL and mul1 and not mcg and k <= INT8_PREFILL_MAX_K and ic % 128 == 0 and oc % 128 == 0 \
+            and getattr(ext, "HAS_INT8_PREFILL", False) and x.dtype == torch.half:
+        # exllamav3 >= 1.7.0 INT8 prefill (LinearEXL3.reconstruct_hgemm): the input is Hadamard-rotated and quantized
+        # per row to int8, the weight slice is reconstructed straight to int8 (fixed mul1 codebook scale), and the
+        # GEMM runs on the int8 tensor cores with the output Hadamard and dequant fused in its epilogue. On GeForce
+        # Ampere the fp16 MMA with fp32 accumulation runs at half rate and the int8 one does not.
+        xc = x if x.is_contiguous() else x.contiguous()
+        xq = torch.empty((rows, ic), dtype=torch.int8, device=x.device)
+        row_scales = torch.empty((rows,), dtype=torch.float32, device=x.device)
+        ext.had_r_128_quant_int8(xc, xq, row_scales, suh, 1.0)
+        slice_n = oc
+        if oc > INT8_SLICE_N:
+            n_slices = (oc + INT8_SLICE_N - 1) // INT8_SLICE_N
+            slice_n = ((oc + n_slices - 1) // n_slices + 127) // 128 * 128
+        wq_ = torch.empty((min(oc, slice_n) * ic,), dtype=torch.int8, device=x.device)
+        for n0 in range(0, oc, slice_n):
+            n1 = min(n0 + slice_n, oc)
+            wq = wq_[:(n1 - n0) * ic].view(n1 - n0, ic)
+            w_scale = ext.reconstruct_int8_slice(wq, trellis, k, False, True, n0)
+            whole = n0 == 0 and n1 == oc
+            ext.igemm_had_dequant(xq, wq, y if whole else y[:, n0:n1], row_scales, svh if whole else svh[n0:n1], w_scale)
+        del wq_, xq
     else:
         # Reconstruct into a SCRATCH buffer, freed on exit: keeping it resident would undo the compression.
         xh = torch.empty_like(x)
