@@ -47,3 +47,92 @@ def exl3_gemm(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
 def _exl3_gemm_fake(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
                     oc: int, k: float, mcg: bool, mul1: bool) -> Tensor:
     return x.new_empty((x.shape[0], oc), dtype=torch.half)
+
+
+# --- Fused projections: one sliced exl3_mgemm for the shards of a fused layer (q/k/v, gate/up, GDN qkv/z) -------------
+# The shards share the input and are cut into equal-width column slices that run as one launch (exllamav3's
+# SlicedMultiLinear scheme, exllamav3 >= 1.7.0): the Hadamard transform of x runs once per shard and the slices fill the
+# GPU together. Used for few rows (decode, MTP verification); above SLICED_MAX_ROWS the per-shard path is kept.
+SLICED_MAX_ROWS = int(os.environ.get("VLLM_QUANTPACK_EXL3_SLICED_ROWS", "32"))
+SLICED: list = []        # index -> Sliced (the custom op only receives the index)
+_SLICED_BUFS: dict = {}   # ((widths, ic, device), rows) -> (outputs, output pointer table, Hadamard scratch)
+
+
+class Sliced:
+    """Pointer tables of a fused layer's shards, plus per-row-count output buffers and output pointer tables (built
+    on first use, outside graph capture: vLLM runs every capture size eagerly first)."""
+
+    def __init__(self, shards: list[dict], device):
+        import math
+        self.shards = shards
+        self.ic = shards[0]["ic"]
+        self.K = shards[0]["K"]
+        self.mcg, self.mul1 = shards[0]["mcg"], shards[0]["mul1"]
+        widths = [s["oc"] for s in shards]
+        self.width = math.gcd(*widths)
+        tp, sp, self.offs, sw, strd, srcs = [], [], [], [], [], []
+        for i, s in enumerate(shards):
+            t = s["trellis"]
+            for n0 in range(0, s["oc"], self.width):
+                tp.append(t.data_ptr() + (n0 // 16) * t.shape[-1] * t.element_size())
+                sp.append(s["svh"].data_ptr() + n0 * s["svh"].element_size())
+                self.offs.append((i, n0 * 2))          # fp16 outputs
+                sw.append(min(self.width, s["oc"] - n0))
+                strd.append(s["oc"])                   # row stride of the shard's trellis and output
+                srcs.append(i)
+        L = lambda v, dt=torch.long: torch.tensor(v, dtype=dt, device=device)
+        self.p_tr, self.p_svh = L(tp), L(sp)
+        self.p_suh = L([s["suh"].data_ptr() for s in shards])
+        self.size_n, self.stride, self.src = L(sw, torch.int32), L(strd, torch.int32), L(srcs, torch.int32)
+        self.n = len(sw)
+        self.carrier = torch.empty((1, 1, self.width), dtype=torch.half, device=device)
+        self.key = (tuple(widths), self.ic, str(device))
+
+    @staticmethod
+    def build(shards: list[dict], device):
+        """A Sliced for these shards, or None when they cannot share one launch."""
+        from exllamav3.ext import exllamav3_ext as ext
+        import math
+        if len(shards) < 2 or not hasattr(ext, "exl3_mgemm"):
+            return None
+        s0 = shards[0]
+        if any(s["K"] != s0["K"] or s["mcg"] != s0["mcg"] or s["mul1"] != s0["mul1"] or s["ic"] != s0["ic"]
+               for s in shards) or not float(s0["K"]).is_integer():
+            return None
+        widths = [s["oc"] for s in shards]
+        w = math.gcd(*widths)
+        if w % 128 or w < 256 or any(x % 128 for x in widths):
+            return None
+        if any(not s["trellis"].is_contiguous() or not s["svh"].is_contiguous() for s in shards):
+            return None
+        return Sliced(shards, device)
+
+    def run(self, x: Tensor) -> Tensor:
+        from exllamav3.ext import exllamav3_ext as ext
+        m = x.shape[0]
+        # Output buffers and pointer tables are shared by every layer with the same shard widths: the layers run one
+        # after another and the outputs are copied out (torch.cat) right away, so one set per (widths, rows) is enough
+        key = (self.key, m)
+        c = _SLICED_BUFS.get(key)
+        if c is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("vllm-quantpack: sliced EXL3 GEMM met a new row count during graph capture")
+            outs = [torch.empty((m, s["oc"]), dtype=torch.half, device=x.device) for s in self.shards]
+            cp = torch.tensor([outs[i].data_ptr() + o for i, o in self.offs], dtype=torch.long, device=x.device)
+            xh = torch.empty((len(self.shards), m, self.ic), dtype=torch.half, device=x.device)
+            c = _SLICED_BUFS[key] = (outs, cp, xh)
+        outs, cp, xh = c
+        ext.exl3_mgemm(x.view(1, m, self.ic), self.p_tr, self.carrier.expand(self.n, m, self.width), self.p_suh, xh,
+                       self.p_svh, None, None, int(self.K), -1, self.mcg, self.mul1, -1, -1, 0, 1,
+                       self.size_n, cp, self.stride, self.src, len(self.shards))
+        return torch.cat(outs, dim=-1)
+
+
+@torch.library.custom_op("quantpack::exl3_sliced", mutates_args=())
+def exl3_sliced(x: Tensor, idx: int, oc: int) -> Tensor:
+    return SLICED[idx].run(x)
+
+
+@exl3_sliced.register_fake
+def _exl3_sliced_fake(x: Tensor, idx: int, oc: int) -> Tensor:
+    return x.new_empty((x.shape[0], oc), dtype=torch.half)

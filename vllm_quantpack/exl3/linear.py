@@ -23,6 +23,8 @@ with what qwen38_exl3_vision 0.4.1 used to add on top by monkeypatching:
 """
 from typing import Any
 
+import os
+
 import torch
 import torch.nn.functional as F
 from vllm.logger import init_logger
@@ -252,6 +254,16 @@ class Exl3LinearMethod(LinearMethodBase):
         release(layer, LINEAR_SUFFIXES)
         if sel is not None:
             layer.exl3_col_sel = torch.tensor(sel, dtype=torch.long, device=dev)
+        layer.exl3_sliced = None
+        if layer.exl3_shards is not None and sel is None and layer.exl3_tp is None and \
+                os.environ.get("VLLM_QUANTPACK_EXL3_SLICED", "1") != "0":
+            sl = ops.Sliced.build(layer.exl3_shards, dev)
+            if sl is not None:
+                layer.exl3_sliced = len(ops.SLICED)
+                ops.SLICED.append(sl)
+                if len(ops.SLICED) in (1, 10, 40, 80):
+                    logger.info("vllm-quantpack: %d fused EXL3 layers use one sliced exl3_mgemm (last: %s, widths %s)",
+                                len(ops.SLICED), self.prefix, [x["oc"] for x in layer.exl3_shards])
         for hook in hooks.LINEAR:
             hook(self.prefix, layer)
 
@@ -392,6 +404,9 @@ class Exl3LinearMethod(LinearMethodBase):
         xf = x.reshape(rows, x.shape[-1]).half()
         if not xf.is_contiguous():
             xf = xf.contiguous()          # the kernels read A as contiguous rows
+        if getattr(layer, "exl3_sliced", None) is not None and rows <= ops.SLICED_MAX_ROWS:
+            out = torch.ops.quantpack.exl3_sliced(xf, layer.exl3_sliced, sum(s["oc"] for s in sh)).to(x.dtype)
+            return out.reshape(*x.shape[:-1], out.shape[-1])
         # One custom op per shard: the extension calls are invisible to Dynamo (see ops.py).
         outs = [torch.ops.quantpack.exl3_gemm(xf, s["trellis"], s["suh"], s["svh"], s["oc"], float(s["K"]),
                                               s["mcg"], s["mul1"]) for s in sh]
