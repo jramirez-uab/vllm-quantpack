@@ -66,6 +66,10 @@ def test_virtual_experts_match_per_expert_path(experts, T, monkeypatch):
     x = torch.randn((T, ex.H), device="cuda", dtype=torch.bfloat16) * 0.5
     ids, w = _routing(ex, T, 8, T)
     ids[0, -1] = -1                                       # an EP padding slot goes to the sentinel bucket
+    # The per-expert path sends hot experts (> GEMM_MAX_ROWS rows) through quantpack::exl3_gemm, whose default is now
+    # the INT8 prefill (1-1.5e-2 from the fp16 path on Qwen4 3.00); pin it to fp16 so only the virtual tiers differ.
+    from vllm_quantpack.exl3 import ops
+    monkeypatch.setattr(ops, "INT8_PREFILL", False)
     monkeypatch.setenv("VLLM_QUANTPACK_MOE_VIRTUAL", "0")
     ref = ex._sum(x, ids, w)
     monkeypatch.setenv("VLLM_QUANTPACK_MOE_VIRTUAL", "1")
@@ -76,11 +80,30 @@ def test_virtual_experts_match_per_expert_path(experts, T, monkeypatch):
     finally:
         torch.cuda.set_sync_debug_mode("default")
     err = ((out - ref).norm() / ref.norm()).item()
-    # Both paths are deterministic (repeat runs differ by ~1e-8). With no expert above fused_rows (T=300 here) they run
-    # the same fused kernel and must agree exactly; hot experts went through a different kernel in the old path and
-    # differ by 1.1-1.7e-3 measured on both checkpoints (summation order of the bf16 products), so 5e-3 there.
-    tol = 1e-5 if T == 300 else 5e-3
+    # Both paths are deterministic (repeat runs differ by ~1e-8). The virtual path runs 16/32/64-row tiles and the old
+    # one a single 16-row launch (different summation order: ~8e-4 measured), and hot experts went through a different
+    # kernel in the old path (1.1-1.7e-3 on both checkpoints), so 5e-3.
+    tol = 5e-3
     assert err < tol, f"relative error {err:.2e}"
+
+
+@gpu
+@pytest.mark.parametrize("T", [2048, 8192])
+def test_batched_reconstruct_matches_virtual_path(experts, T, monkeypatch):
+    """VLLM_QUANTPACK_MOE_RECON=1: experts above fused_rows go through exllamav3's batched reconstruct tier."""
+    ex = experts
+    if ex.gateless:
+        pytest.skip("gateless layers keep the virtual path")
+    x = torch.randn((T, ex.H), device="cuda", dtype=torch.bfloat16) * 0.5
+    ids, w = _routing(ex, T, 8, T + 1)
+    ref = ex._sum(x, ids, w)
+    monkeypatch.setattr(type(ex), "RECON", True)
+    if not ex._recon_layer():
+        pytest.skip("exllamav3 without moe_batch_recon")
+    out = ex._sum(x, ids, w)
+    err = ((out - ref).norm() / ref.norm()).item()
+    # the tier folds the Hadamards into fp16 weights: ~2-3e-3 measured (RTX 3090, 2048-8192 rows)
+    assert err < 1e-2, f"relative error {err:.2e}"
 
 
 @gpu

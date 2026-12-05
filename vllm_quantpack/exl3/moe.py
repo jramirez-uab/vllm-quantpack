@@ -208,12 +208,69 @@ class _Experts:
         g, u, d = self.gate, self.up, self.down
         tabs = [t.index_select(0, e) for t in (g.p_trellis, g.p_suh, g.p_svh, u.p_trellis, u.p_suh, u.p_svh,
                                                d.p_trellis, d.p_suh, d.p_svh)]
-        tiers = ((1, 63, 16), (64, R, 64)) if g.mul1 else ((1, R, 16),)   # wide row tiles exist for mul1 only
-        for lo, hi, m_tile in tiers:
+        for lo, hi, m_tile in self._tiers(R):
             _exl3_moe(ext, y, out, vcount, tok_sorted, w_sorted, self.tsg, self.tsu, self.tig, self.tiu,
                          2 if self.gateless else 0, g.K, u.K, d.K, *tabs,
                          g.mcg, g.mul1, u.mcg, u.mul1, d.mcg, d.mul1,
                          0.0, -1, None, None, lo, hi, m_tile)
+
+    def _tiers(self, hi):
+        """Row tiers of the fused kernel: 16-, 32- and 64-row tiles (as exllamav3 1.7 plans them; the wide tiles exist for
+        the mul1 codebook only). The 32-row tier is 1-4 % faster than splitting at 64 rows (RTX 3090, 2048-8192 rows)."""
+        return ((1, 16, 16), (17, 32, 32), (33, hi, 64)) if self.gate.mul1 else ((1, hi, 16),)
+
+    # Prefill: experts with more than fused_rows rows go through exllamav3's batched reconstruct tier (dequantize the
+    # group's weights to fp16 once, ragged fp16 GEMMs) instead of being cut into virtual experts that decode their weights
+    # again per chunk. Costs one host sync per MoE layer and the tier's scratch (EXL3_MOE_RECON_MB). RTX 3090, 8192 rows:
+    # -11 % with skewed routing, even with uniform routing, slower below ~4096 rows. 0 (default) keeps the virtual path.
+    RECON = os.environ.get("VLLM_QUANTPACK_MOE_RECON", "0") != "0"
+
+    def _recon_layer(self):
+        r = getattr(self, "_recon", None)
+        if r is None:
+            try:
+                from exllamav3.modules.moe_batch_recon import BatchReconLayer
+                g, u, d = self.gate, self.up, self.down
+                r = BatchReconLayer((g.ic, g.oc, g.K), (u.ic, u.oc, u.K), (d.ic, d.oc, d.K),
+                                    (g.mcg, g.mul1), (u.mcg, u.mul1), (d.mcg, d.mul1), "silu", 0.0, g.trellis.device,
+                                    {"g": (g.suh, g.svh), "u": (u.suh, u.svh), "d": (d.suh, d.svh)})
+                r.set_static_pointers(g.p_trellis, u.p_trellis, d.p_trellis)
+            except Exception as e:  # older exllamav3 or an unsupported layer: keep the virtual path
+                logger.warning("vllm-quantpack: %s: batched reconstruct unavailable (%s)", self.prefix, e)
+                r = False
+            self._recon = r
+        return r
+
+    def fused_recon(self, y, out, count, tok_sorted, w_sorted, T):
+        """Prefill: the fused kernel takes the experts with <= fused_rows rows (it skips the others), the batched
+        reconstruct tier the rest. out has T + 1 rows (the last one is the tier's padding sink)."""
+        from exllamav3.ext import exllamav3_ext as ext
+        g, u, d = self.gate, self.up, self.down
+        R = self.fused_rows
+        for lo, hi, m_tile in self._tiers(R):
+            _exl3_moe(ext, y, out[:T], count, tok_sorted, w_sorted, self.tsg, self.tsu, self.tig, self.tiu, 0,
+                      g.K, u.K, d.K, g.p_trellis, g.p_suh, g.p_svh, u.p_trellis, u.p_suh, u.p_svh,
+                      d.p_trellis, d.p_suh, d.p_svh, g.mcg, g.mul1, u.mcg, u.mul1, d.mcg, d.mul1,
+                      0.0, -1, None, None, lo, hi, m_tile)
+        cl = count.tolist()
+        heavy = [e for e in range(self.E) if cl[e] > R]
+        if not heavy:
+            return
+        r = self._recon
+        groups = r.plan(heavy, lambda e: cl[e])
+        dev = y.device
+        y_ext = torch.cat([y, y.new_zeros((1, y.shape[1]))])
+        tok_ext = torch.cat([tok_sorted, torch.full((1,), T, dtype=tok_sorted.dtype, device=dev)])
+        w_ext = torch.cat([w_sorted, w_sorted.new_zeros((1,))])
+        starts = [0]
+        for c in cl:
+            starts.append(starts[-1] + c)
+        meta = r.pack_groups_meta(groups, starts, cl)
+        off = 0
+        for grp in groups:
+            r.run_group(y_ext, out, tok_ext, w_ext, grp, [starts[e] for e in grp], [cl[e] for e in grp],
+                        meta_d=meta[:, off:off + len(grp)])
+            off += len(grp)
 
     def forward(self, x, topk_ids, topk_weights):
         out = self._sum(x, topk_ids, topk_weights)
@@ -241,6 +298,11 @@ class _Experts:
             # nothing read on the CPU, so this path can be captured in a CUDA graph.
             self.fused(y, out, count, tok_sorted, w_sorted, -1, 1, self.fused_rows)
             return out
+        if self.RECON and not self.gateless and self._recon_layer():
+            del out
+            out1 = torch.zeros((T + 1, self.H), dtype=torch.float, device=x.device)
+            self.fused_recon(y, out1, count, tok_sorted, w_sorted, T)
+            return out1[:T]
         if os.environ.get("VLLM_QUANTPACK_MOE_VIRTUAL", "1") != "0":
             self.fused_virtual(y, out, count, tok_sorted, w_sorted, T, k)
             return out
