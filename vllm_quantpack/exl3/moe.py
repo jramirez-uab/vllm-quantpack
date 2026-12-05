@@ -40,7 +40,7 @@ import torch.nn.functional as F
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
 
-from . import hooks
+from . import coop_prep, hooks
 from .names import EXPERT_SUFFIXES, expert_store_key, gateless_up_key
 
 logger = init_logger("vllm.quantpack.exl3.moe")
@@ -156,12 +156,32 @@ class _Experts:
         n = smax * (g.oc // 128) + self.COOP_ROWS * (d.oc // 128) + 2 * smax + 3
         self.c_ctr = _buffer(dev, "c_ctr", (n,), torch.int)
         self.c_ctr.zero_()
+        self.c_xh = _buffer(dev, "c_xh", (self.COOP_ROWS * self.H,), torch.half)
+        self.c_sel = _buffer(dev, "c_sel", (slots,), torch.long)
+        self.c_rw = _buffer(dev, "c_rw", (slots,), torch.half)
         return True
+
+    # VLLM_QUANTPACK_MOE_COOP_PREP=0 goes back to the torch conversions and the output copy
+    COOP_PREP = os.environ.get("VLLM_QUANTPACK_MOE_COOP_PREP", "1") != "0"
 
     def coop_sum(self, x, topk_ids, topk_weights):
         from exllamav3.ext import exllamav3_ext as ext
         T = topk_ids.shape[0]
         g, u, d = self.gate, self.up, self.down
+        if (self.COOP_PREP and T <= self.COOP_ROWS and x.dtype in (torch.bfloat16, torch.half)
+                and coop_prep.can_prep(x, topk_ids, topk_weights)):
+            # one launch for the three input conversions, and the result is returned as a view of the kernel's
+            # fp32 output: the caller converts it to x.dtype right away (a new tensor), before the next layer
+            # reuses the buffer. 5 small kernels per layer -> 2.
+            xh, sel, rw = coop_prep.coop_prep(x, topk_ids, topk_weights, self.c_xh, self.c_sel, self.c_rw)
+            ext.exl3_moe_coop(xh, sel, rw, 0, self.E, g.ic,
+                              g.p_trellis, g.p_suh, g.p_svh, u.p_trellis, u.p_suh, u.p_svh,
+                              d.p_trellis, d.p_suh, d.p_svh, None, None, None,
+                              float(g.K), float(u.K), float(d.K), g.mcg, g.mul1,
+                              0, 0.0, 0.0, True,
+                              self.c_had_g, self.c_had_u, self.c_gu_g, self.c_gu_u, self.c_act, self.c_dout,
+                              self.c_ctr, self.c_out, None, None)
+            return self.c_out[:T, :self.H]
         xh = x.half()
         sel = topk_ids.long()
         rw = topk_weights.reshape(T, -1).half()

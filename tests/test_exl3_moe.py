@@ -131,3 +131,26 @@ def test_coop_decode_matches_generic_kernel(experts, T):
     err = ((out - ref).norm() / ref.norm()).item()
     # Different kernels, both fp16 with fp32 sums: 1.5-1.9e-3 measured on Qwen4-35B-A3B EXL3 3.00
     assert err < 5e-3, f"relative error {err:.2e}"
+
+
+@gpu
+@pytest.mark.parametrize("T", [1, 3, 8])
+@pytest.mark.parametrize("strided", [False, True])
+def test_coop_prep_matches_torch_conversions(experts, T, strided, monkeypatch):
+    """The fused input conversion (one Triton launch) feeds exl3_moe_coop the same fp16/int64/fp16 tensors as
+    x.half() / ids.long() / w.half(), so the result must be bitwise equal; also with a row-strided x (a slice of a
+    wider activation) and a padding slot."""
+    ex = experts
+    if not ex.coop:
+        pytest.skip("exl3_moe_coop not available for this layer")
+    base = torch.randn((T, ex.H * (2 if strided else 1)), device="cuda", dtype=torch.bfloat16) * 0.5
+    x = base[:, :ex.H]
+    ids, w = _routing(ex, T, 8, 200 + T)
+    if T >= 3:
+        ids[1, -1] = -1
+    monkeypatch.setattr(ex, "COOP_PREP", False)
+    ref = ex._sum(x, ids, w).clone()
+    monkeypatch.setattr(ex, "COOP_PREP", True)
+    out = ex._sum(x, ids, w)
+    assert out.data_ptr() == ex.c_out.data_ptr(), "fast path not taken"
+    assert torch.equal(out, ref), f"max abs diff {(out - ref).abs().max().item():.3e}"
