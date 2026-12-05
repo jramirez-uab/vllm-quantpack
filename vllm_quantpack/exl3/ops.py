@@ -30,16 +30,33 @@ def exl3_gemm(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
               oc: int, k: float, mcg: bool, mul1: bool) -> Tensor:
     # k is declared float because the mul1 half rates are 1.5/2.5/3.5; the extension takes either, but a custom-op schema
     # has to pick one type, so narrow it back here.
+    y = torch.empty((x.shape[0], oc), dtype=torch.half, device=x.device)
+    _gemm_into(x, trellis, suh, svh, k, mcg, mul1, y)
+    return y
+
+
+def _int8_ok(ext, x, k, mcg, mul1, ic, oc) -> bool:
+    return INT8_PREFILL and mul1 and not mcg and k <= INT8_PREFILL_MAX_K and ic % 128 == 0 and oc % 128 == 0 \
+        and getattr(ext, "HAS_INT8_PREFILL", False) and x.dtype == torch.half
+
+
+def _gemm_into(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor, k: float, mcg: bool, mul1: bool, y: Tensor) -> None:
+    """One EXL3 shard: y (rows, oc) = x @ W. y may be a column slice of a wider output (row stride > oc): the INT8 path
+    writes it in place, the other paths go through a contiguous scratch when it is."""
     from exllamav3.ext import exllamav3_ext as ext
     if float(k).is_integer():
         k = int(k)
     rows, ic = x.shape
-    y = torch.empty((rows, oc), dtype=torch.half, device=x.device)
+    oc = y.shape[1]
+    if not (rows > GEMM_MAX_ROWS and _int8_ok(ext, x, k, mcg, mul1, ic, oc)) and not y.is_contiguous():
+        t = torch.empty((rows, oc), dtype=torch.half, device=x.device)
+        _gemm_into(x, trellis, suh, svh, k, mcg, mul1, t)
+        y.copy_(t)
+        return
     if rows <= GEMM_MAX_ROWS:
         # (A, trellis, C, suh, A_had_scratch, svh, kernel, mcg, mul1, acc_mode); kernel -1 lets the extension choose.
         ext.exl3_gemm(x, trellis, y, suh, torch.empty_like(x), svh, -1, mcg, mul1, 0)
-    elif INT8_PREFILL and mul1 and not mcg and k <= INT8_PREFILL_MAX_K and ic % 128 == 0 and oc % 128 == 0 \
-            and getattr(ext, "HAS_INT8_PREFILL", False) and x.dtype == torch.half:
+    elif _int8_ok(ext, x, k, mcg, mul1, ic, oc):
         # exllamav3 >= 1.7.0 INT8 prefill (LinearEXL3.reconstruct_hgemm): the input is Hadamard-rotated and quantized
         # per row to int8, the weight slice is reconstructed straight to int8 (fixed mul1 codebook scale), and the
         # GEMM runs on the int8 tensor cores with the output Hadamard and dequant fused in its epilogue. On GeForce
@@ -69,7 +86,26 @@ def exl3_gemm(x: Tensor, trellis: Tensor, suh: Tensor, svh: Tensor,
         ext.hgemm_recon(xh, w, y)
         del w, xh
         ext.had_r_128(y, y, None, svh, 1.0)
+
+
+# --- Fused projections above SLICED_MAX_ROWS: every shard writes its own columns of one output ------------------------
+# (no per-shard outputs joined by torch.cat afterwards: 1.3 % of a 71k-token Qwen4 prefill on a 3090 went to that copy)
+SHARDS: list = []         # index -> list of shard dicts (the custom op only receives the index)
+
+
+@torch.library.custom_op("quantpack::exl3_gemm_shards", mutates_args=())
+def exl3_gemm_shards(x: Tensor, idx: int, oc: int) -> Tensor:
+    y = torch.empty((x.shape[0], oc), dtype=torch.half, device=x.device)
+    c0 = 0
+    for s in SHARDS[idx]:
+        _gemm_into(x, s["trellis"], s["suh"], s["svh"], float(s["K"]), s["mcg"], s["mul1"], y[:, c0:c0 + s["oc"]])
+        c0 += s["oc"]
     return y
+
+
+@exl3_gemm_shards.register_fake
+def _exl3_gemm_shards_fake(x: Tensor, idx: int, oc: int) -> Tensor:
+    return x.new_empty((x.shape[0], oc), dtype=torch.half)
 
 
 @exl3_gemm.register_fake

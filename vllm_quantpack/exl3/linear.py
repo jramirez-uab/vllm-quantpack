@@ -254,6 +254,10 @@ class Exl3LinearMethod(LinearMethodBase):
         release(layer, LINEAR_SUFFIXES)
         if sel is not None:
             layer.exl3_col_sel = torch.tensor(sel, dtype=torch.long, device=dev)
+        layer.exl3_cat = None
+        if layer.exl3_shards is not None and len(layer.exl3_shards) > 1:
+            layer.exl3_cat = len(ops.SHARDS)
+            ops.SHARDS.append(layer.exl3_shards)
         layer.exl3_sliced = None
         if layer.exl3_shards is not None and sel is None and layer.exl3_tp is None and \
                 os.environ.get("VLLM_QUANTPACK_EXL3_SLICED", "1") != "0":
@@ -407,8 +411,12 @@ class Exl3LinearMethod(LinearMethodBase):
         if getattr(layer, "exl3_sliced", None) is not None and rows <= ops.SLICED_MAX_ROWS:
             out = torch.ops.quantpack.exl3_sliced(xf, layer.exl3_sliced, sum(s["oc"] for s in sh)).to(x.dtype)
             return out.reshape(*x.shape[:-1], out.shape[-1])
-        # One custom op per shard: the extension calls are invisible to Dynamo (see ops.py).
-        outs = [torch.ops.quantpack.exl3_gemm(xf, s["trellis"], s["suh"], s["svh"], s["oc"], float(s["K"]),
-                                              s["mcg"], s["mul1"]) for s in sh]
-        out = (outs[0] if len(outs) == 1 else torch.cat(outs, dim=-1)).to(x.dtype)
+        # The extension calls are invisible to Dynamo (see ops.py): one custom op per layer, the shards of a fused layer
+        # writing their columns of one output.
+        if getattr(layer, "exl3_cat", None) is not None:
+            out = torch.ops.quantpack.exl3_gemm_shards(xf, layer.exl3_cat, sum(s["oc"] for s in sh)).to(x.dtype)
+            return out.reshape(*x.shape[:-1], out.shape[-1])
+        s = sh[0]
+        out = torch.ops.quantpack.exl3_gemm(xf, s["trellis"], s["suh"], s["svh"], s["oc"], float(s["K"]),
+                                            s["mcg"], s["mul1"]).to(x.dtype)
         return out.reshape(*x.shape[:-1], out.shape[-1])
