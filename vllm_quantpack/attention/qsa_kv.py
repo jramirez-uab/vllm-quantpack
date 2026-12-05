@@ -14,6 +14,7 @@ untouched (bf16).
 Not covered (refused at start): HiSparse, and the fused prepare/write launch (it writes fp8/bf16 rows; QSA falls back to
 the separate writer, as below sm_89 with an fp8 cache). Prefill and decode both take this split-K kernel.
 """
+import os
 import torch
 
 NAMES = {"k8v4_per_token_head": 8, "int4_per_token_head": 4}
@@ -24,9 +25,24 @@ _ROTATIONS = {}
 # a value set here overrides the table (the sweep in tests/gpu_qsa_kv.py does).
 PREFILL_CONFIG = None
 HOST_ROTATION_MIN_ROWS = None
-# measured per compute capability and K bits (RTX 3090, 4050 prefill rows): sm_86 k8v4 41.9 -> 18.1 ms, int4
-# 21.1 -> 9.7 ms (stock bf16 QSA 12.0 ms). Other devices keep the stock launch until measured.
-TUNED_PREFILL = {(8, 6): {8: (16, 2, 2), 4: (64, 2, 2)}, (8, 9): {8: (64, 2, 2), 4: (64, 2, 2)}}
+# register cap (ptx .maxnreg) of the one-split prefill launch; None = compiler choice. Set by sweeps.
+PREFILL_MAXNREG = None
+# int8 query for the k8v4 QK^T (SageAttention-style) in the prefill / decode launch; None = per-device default below
+Q_INT8_PREFILL = os.environ.get("VLLM_QUANTPACK_QSA_Q8", "0") != "0"
+Q_INT8_DECODE = os.environ.get("VLLM_QUANTPACK_QSA_Q8", "0") != "0"
+# token-major int8 key tiles (each token's key bytes contiguous, transposed in registers): bit-exact, faster loads.
+# Only for 8-bit keys: on the packed int4 keys it measured slower (A40, 4050 rows: 9.5 -> 10.8 ms)
+K_ROWMAJOR = os.environ.get("VLLM_QUANTPACK_QSA_ROWMAJOR", "1") != "0"
+# (block_n, num_warps, num_splits, num_stages) of the split decode / verify launch (use_prefill_config False). None = the
+# tuned value for the device and row count (TUNED_DECODE), else the stock table; set here, it overrides the table (sweeps).
+DECODE_CONFIG = None
+# per compute capability: ((max rows, config), ...), first match wins; rows above the last entry keep the stock table
+# measured on sm_86 (A40, k8v4 row-major keys, deep rows; stock bf16 QSA in brackets): 2 rows 40.4 us (34.2),
+# 4: 56.7 (55.6), 8: 87.5 (83.8), 16: 139.2 (83.5); the stock k8v4 table gave 71.7 / 124.7 / 223.2 / 518.5
+TUNED_DECODE = {(8, 6): ((2, (64, 8, 16, 1)), (4, (64, 8, 8, 1)), (8, (64, 8, 4, 1)), (16, (64, 2, 4, 2)))}
+# measured per compute capability and K bits (4050 prefill rows): sm_86 k8v4 41.9 -> 18.1 ms (RTX 3090), 15.0 ms
+# with row-major keys (A40, stock bf16 QSA 14.7 ms); int4 21.1 -> 9.7 ms. Other devices keep the stock launch until measured.
+TUNED_PREFILL = {(8, 6): {8: (16, 2, 1), 4: (64, 2, 2)}, (8, 9): {8: (64, 2, 2), 4: (64, 2, 2)}}
 TUNED_HOST_ROTATION_MIN_ROWS = {(8, 6): 1024, (8, 9): 1024}
 _CAPABILITY = {}
 
@@ -46,6 +62,16 @@ def prefill_tuning(bits, device):
     if rows is None:
         rows = TUNED_HOST_ROTATION_MIN_ROWS.get(cap, 1 << 30)
     return cfg, rows
+
+
+def decode_tuning(num_rows, device):
+    """(block_n, num_warps, num_splits, num_stages) of the decode launch for this device and row count, or None."""
+    if DECODE_CONFIG is not None:
+        return DECODE_CONFIG
+    for max_rows, cfg in TUNED_DECODE.get(_capability(device), ()):
+        if num_rows <= max_rows:
+            return cfg
+    return None
 
 
 def key_bytes(bits, head_size):
@@ -144,7 +170,14 @@ def attention(bits, query, kv_cache, indices, block_table, token_to_req, use_pre
     if use_prefill_config and num_splits == 1 and prefill_cfg is not None:
         block_n, warps, stages = prefill_cfg
         num_tiles = triton.cdiv(width, block_n)
+    elif not use_prefill_config:
+        dec = decode_tuning(num_rows, query.device)
+        if dec is not None:
+            block_n, warps, num_splits, stages = dec
+            num_tiles = triton.cdiv(width, block_n)
+            num_splits = max(1, min(num_splits, num_tiles))
     fused = not (num_splits == 1 and num_rows >= host_rows)
+    extra = {"maxnreg": PREFILL_MAXNREG} if use_prefill_config and num_splits == 1 and PREFILL_MAXNREG else {}
     if fused:
         q_in, attn = query, out
     else:
@@ -169,7 +202,8 @@ def attention(bits, query, kv_cache, indices, block_table, token_to_req, use_pre
         PAGE_SIZE=key_cache.shape[1], PAGE_TABLE_WIDTH=block_table.shape[1],
         GROUP_SIZE=group_size, HEAD_DIM=head_size, NUM_QUERY_HEADS=num_heads,
         NUM_SPLITS=num_splits, NUM_TILES=num_tiles, BLOCK_M=triton_next_pow2(group_size), BLOCK_N=block_n,
-        K_BITS=bits, FUSED_ROT=fused, num_warps=warps, num_stages=stages)
+        K_BITS=bits, FUSED_ROT=fused, Q_INT8=bool(Q_INT8_PREFILL if use_prefill_config else Q_INT8_DECODE), K_ROWMAJOR=bool(K_ROWMAJOR and bits == 8),
+        num_warps=warps, num_stages=stages, **extra)
     if not fused:
         o = (attn.reshape(-1, head_size) @ irot).float() * (1.0 / head_size)
         out.copy_((o.to(torch.bfloat16).float() * torch.sigmoid(gate.reshape(o.shape).float())).view_as(out))

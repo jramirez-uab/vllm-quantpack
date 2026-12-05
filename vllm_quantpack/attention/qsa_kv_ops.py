@@ -37,7 +37,7 @@ def _qsa_packed_splitk_kernel(
     PAGE_SIZE: tl.constexpr, PAGE_TABLE_WIDTH: tl.constexpr,
     GROUP_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr, NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr, NUM_TILES: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-    K_BITS: tl.constexpr, FUSED_ROT: tl.constexpr,
+    K_BITS: tl.constexpr, FUSED_ROT: tl.constexpr, Q_INT8: tl.constexpr = False, K_ROWMAJOR: tl.constexpr = False,
 ) -> None:
     HALF: tl.constexpr = HEAD_DIM // 2
     row = tl.program_id(0)
@@ -85,6 +85,13 @@ def _qsa_packed_splitk_kernel(
         q_odd = q_odd_acc.to(tl.bfloat16)
         q_sum = tl.sum(q_even.to(tl.float32) + q_odd.to(tl.float32), axis=1)
 
+    if K_BITS == 8 and Q_INT8:
+        # SageAttention-style: the query quantized to int8 per (row, head), so QK^T runs on the int8 tensor cores
+        # straight from the int8 keys (no key conversion, 2x the bf16 MMA rate); the query scale joins the key scale
+        q_f = query.to(tl.float32)
+        q_scale = tl.maximum(tl.max(tl.abs(q_f), axis=1), 1.0e-20) / 127.0
+        q_div = q_f / q_scale[:, None]
+        query_i8 = tl.where(q_div >= 0, q_div + 0.5, q_div - 0.5).to(tl.int8)
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc_even = tl.zeros((BLOCK_M, HALF), dtype=tl.float32)
@@ -112,11 +119,25 @@ def _qsa_packed_splitk_kernel(
         k_rows = k_cache_ptr + safe_page[None, :] * stride_k_block + page_offset[None, :] * stride_k_token \
             + kv_head * stride_k_head
         if K_BITS == 8:
-            keys = tl.load(k_rows + dim_offsets[:, None], mask=valid[None, :], other=0)
-            # int8 is exact in bf16 (8-bit significand), so the dot stays on the bf16 tensor cores
-            scores = tl.dot(query, keys.to(tl.bfloat16)) * k_scale_raw[None, :]
+            if K_ROWMAJOR:
+                # token-major tile (each token's 256 key bytes contiguous), transposed in registers for the dot
+                k_tok = k_cache_ptr + safe_page[:, None] * stride_k_block + page_offset[:, None] * stride_k_token \
+                    + kv_head * stride_k_head
+                keys = tl.trans(tl.load(k_tok + dim_offsets[None, :], mask=valid[:, None], other=0))
+            else:
+                keys = tl.load(k_rows + dim_offsets[:, None], mask=valid[None, :], other=0)
+            if Q_INT8:
+                scores = tl.dot(query_i8, keys, out_dtype=tl.int32).to(tl.float32) * (q_scale[:, None] * k_scale_raw[None, :])
+            else:
+                # int8 is exact in bf16 (8-bit significand), so the dot stays on the bf16 tensor cores
+                scores = tl.dot(query, keys.to(tl.bfloat16)) * k_scale_raw[None, :]
         else:
-            packed = tl.load(k_rows + half_offsets[:, None], mask=valid[None, :], other=0)
+            if K_ROWMAJOR:
+                k_tok = k_cache_ptr + safe_page[:, None] * stride_k_block + page_offset[:, None] * stride_k_token \
+                    + kv_head * stride_k_head
+                packed = tl.trans(tl.load(k_tok + half_offsets[None, :], mask=valid[:, None], other=0))
+            else:
+                packed = tl.load(k_rows + half_offsets[:, None], mask=valid[None, :], other=0)
             k_scale, k_zero = _scale_and_zero(k_scale_raw)
             raw = tl.dot(q_even, (packed & 0xF).to(tl.bfloat16))
             raw = tl.dot(q_odd, ((packed >> 4) & 0xF).to(tl.bfloat16), acc=raw)
