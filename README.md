@@ -28,14 +28,15 @@ Measured with Qwen4-35B-A3B:
 |---|---|---|---|---|
 | EXL3 3.0 bpw, RTX 3090 24 GB | 71k prompt | ~4,750 | ~140 | |
 | EXL3 2.4 bpw, RTX 5060 Ti 16 GB, `int4_per_token_head`, MTP 1, every expert in VRAM | 262,144 | 2,300-2,400 | 90-118 | |
-| same, 2 sessions of 262,144 with 2.05 GiB of experts in RAM | 2 x 262,144 | 900-1,350 each with two at once | ~60 (39 + 39 with two) | 2 of 2 at 259k at once |
+| same, 2 sessions sharing one 262,144-token pool, every expert in VRAM | 262,144 shared | 2,300-2,400 | 113 (90 + 90 with two) | 259k found; 2 at 128k at once |
+| same, 2 full sessions of 262,144 with 2.05 GiB of experts in RAM | 2 x 262,144 | 900-1,350 each with two at once | ~60 (39 + 39 with two) | 2 of 2 at 259k at once |
 | GPTQ, L40S 48 GB, `k8v4_per_token_head`, MTP 1 | 524,288 | 6,774 / 6,413 / 5,976 at 16k / 128k / 491k | 102 / 98 / 97 | 8 of 8 |
 
-A 16 GB setup (vision off; with vision, move ~0.6 GiB of experts to RAM):
+A 16 GB setup, 2 sessions sharing one 262,144-token pool (vision off; with vision and 1 session, move ~0.6 GiB of experts to RAM):
 
 ```
 VLLM_DISABLE_SHARED_EXPERTS_STREAM=1 vllm serve QWEN4_EXL3_DIR --served-model-name qwen4 \
-  --max-model-len 262144 --max-num-seqs 1 --kv-cache-memory=2120000000 --max-num-batched-tokens 1024 \
+  --max-model-len 262144 --max-num-seqs 2 --kv-cache-memory=2120000000 --max-num-batched-tokens 1024 \
   --kv-cache-dtype int4_per_token_head --compilation-config '{"max_cudagraph_capture_size":4}' \
   --speculative-config '{"method":"mtp","num_speculative_tokens":1}' --limit-mm-per-prompt '{"image":0,"video":0}' \
   --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4 \
