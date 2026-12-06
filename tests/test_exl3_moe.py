@@ -70,6 +70,8 @@ def test_virtual_experts_match_per_expert_path(experts, T, monkeypatch):
     # the INT8 prefill (1-1.5e-2 from the fp16 path on Qwen4 3.00); pin it to fp16 so only the virtual tiers differ.
     from vllm_quantpack.exl3 import ops
     monkeypatch.setattr(ops, "INT8_PREFILL", False)
+    # T >= VLLM_QUANTPACK_MOE_RECON (4096) would take the batched reconstruct tier, which syncs with the host by design
+    monkeypatch.setattr(type(ex), "RECON", 0)
     monkeypatch.setenv("VLLM_QUANTPACK_MOE_VIRTUAL", "0")
     ref = ex._sum(x, ids, w)
     monkeypatch.setenv("VLLM_QUANTPACK_MOE_VIRTUAL", "1")
