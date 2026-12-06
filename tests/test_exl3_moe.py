@@ -16,8 +16,8 @@ CKPTS = [p for p in os.environ.get("VLLM_QUANTPACK_TEST_MOE", "").split(",") if 
 _NAME = re.compile(r"^(.*\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.(trellis|suh|svh|mcg|mul1)$")
 
 
-def _load_layer(ckpt):
-    """_Experts of the first MoE layer of an EXL3 checkpoint."""
+def _load_layer(ckpt, host=frozenset()):
+    """_Experts of the first MoE layer of an EXL3 checkpoint (`host`: experts whose trellis lives in host RAM)."""
     from safetensors import safe_open
     from vllm_quantpack.exl3 import moe, ops  # noqa: F401  (ops registers quantpack::exl3_gemm)
     wmap = json.load(open(os.path.join(ckpt, "model.safetensors.index.json")))["weight_map"]
@@ -36,7 +36,7 @@ def _load_layer(ckpt):
     for proj in ("up_proj", "down_proj") if gateless else ("gate_proj", "up_proj", "down_proj"):
         per = [{s: store[(e, proj, s)] for s in ("trellis", "suh", "svh", "mcg", "mul1") if (e, proj, s) in store}
                for e in range(E)]
-        projs[proj] = moe._Proj(proj, per, torch.device("cuda", torch.cuda.current_device()))
+        projs[proj] = moe._Proj(proj, per, torch.device("cuda", torch.cuda.current_device()), host)
     if gateless:
         projs["gate_proj"] = projs["up_proj"]
     return moe._Experts(prefix, projs["gate_proj"], projs["up_proj"], projs["down_proj"], torch.device("cuda", torch.cuda.current_device()),
@@ -173,3 +173,26 @@ def test_coop_prep_matches_torch_conversions(experts, T, strided, monkeypatch):
     out = ex._sum(x, ids, w)
     assert out.data_ptr() == ex.c_out.data_ptr(), "fast path not taken"
     assert torch.equal(out, ref), f"max abs diff {(out - ref).abs().max().item():.3e}"
+
+
+@gpu
+@pytest.mark.parametrize("T", [1, 3, 300, 2048])
+def test_host_experts_match_vram_experts_bit_for_bit(experts, T, request):
+    """moe_host.py: half the experts' trellis in pinned host RAM (UVA). The kernels read the same bytes through the
+    pointer tables. Decode (coop) gives the same bits as the all-VRAM layer; the prefill tiers add expert outputs with
+    atomics, so their summation order (and the last bits) changes from run to run even with every expert in VRAM."""
+    ex = experts
+    half = frozenset(range(0, ex.E, 2))
+    hx = _load_layer(request.node.callspec.params["experts"], host=half)
+    assert hx.gate.trellis is None and hx.gate.host_bytes > 0
+    x = torch.randn((T, ex.H), device="cuda", dtype=torch.bfloat16) * 0.5
+    ids, w = _routing(ex, T, 8, 11 + T)
+    ref = ex.forward(x, ids, w)
+    out = hx.forward(x, ids, w)
+    torch.cuda.synchronize()
+    diff = (out.float() - ref.float()).abs().max().item()
+    if T <= 16:
+        assert torch.equal(out, ref), f"max abs diff {diff:.3e}"
+    else:
+        # atomic-add ordering noise: 1.2e-7 measured (Qwen4 2.4 bpw, RTX 5060 Ti, 300 and 2048 rows)
+        assert diff < 1e-6, f"max abs diff {diff:.3e}"

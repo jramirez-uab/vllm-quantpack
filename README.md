@@ -37,10 +37,34 @@ model-family fixes they need, in stock vLLM: no patch to vLLM, no per-model plug
   `int4_per_token_head` as the main KV cache of its QSA sparse attention (392 and 264 bytes per token and KV head at
   head size 256, against 1024 in bf16), with a split-K Triton kernel that reads the packed cache directly. Prefill
   launch settings are tuned per GPU for sm_86 and sm_89; other GPUs keep vLLM's settings.
+- Routed EXL3 experts in host RAM, read in place by the GPU kernels, to fit a MoE pack on a smaller GPU: see
+  [MoE experts in host RAM](#moe-experts-in-host-ram).
 - `tools/exl3_ngram_bf16.py`: exllamav3 1.7 stores the Qwen4 n-gram (PLE) table in its own quantized format, which
   vLLM cannot read. The tool builds a directory that vLLM loads: the EXL3 weights plus the source BF16 n-gram tensors
   (linked, not copied, when they sit in files of their own) and a matching index. With service-ple the table is then
   served remotely.
+
+## MoE experts in host RAM
+
+The fused MoE kernels reach every expert through a table of pointers, so the trellis of some experts can live in
+pinned host memory instead of VRAM: their pointers are UVA views of that memory and the GPU reads those weights over
+PCIe each time the expert is routed. The kernels, CUDA graphs and prefill paths are the same, and so are the results:
+in decode a layer with half its experts in host RAM gives the same bits as the all-VRAM layer, and in prefill it
+stays within the run-to-run noise of the atomic expert sum (1.2e-7 measured). Served greedy (Qwen4 2.4 bpw, 1.4 GiB
+of experts in RAM) the completions and the logprobs of prompt and completion match the all-VRAM run. Only the trellis moves (the
+bulk of an expert's bytes); `suh`/`svh` stay in VRAM.
+
+| variable | meaning |
+|---|---|
+| `VLLM_QUANTPACK_MOE_HOST_GB` | GiB of expert trellis to keep in host RAM (default 0, off) |
+| `VLLM_QUANTPACK_MOE_HOST_POLICY` | `layers`: whole layers from the first (what `--cpu-offload-gb` does); `freq`: the least-routed experts of the whole model (default when a frequency file is given) |
+| `VLLM_QUANTPACK_MOE_HOST_FREQ` | routing counts per layer, written by `VLLM_QUANTPACK_MOE_STATS` |
+| `VLLM_QUANTPACK_MOE_STATS` | write those counts to this JSON file (run with `--enforce-eager`) |
+
+The PCIe traffic per token is the routed share of the host experts, so the policy decides what a given amount of
+freed VRAM costs: on Qwen4-35B-A3B, 1.5 GiB placed by `freq` carries 2.6% of the routing, against 16% with `layers`.
+Each layer logs how many of its experts went to host RAM and their size. The budget is counted in experts of the first
+planned layer, which is exact for packs whose experts share one bitrate.
 
 ## int4 KV cache
 

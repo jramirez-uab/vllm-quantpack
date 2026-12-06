@@ -40,7 +40,7 @@ import torch.nn.functional as F
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
 
-from . import coop_prep, hooks
+from . import coop_prep, hooks, moe_host
 from .names import EXPERT_SUFFIXES, expert_store_key, gateless_up_key
 
 logger = init_logger("vllm.quantpack.exl3.moe")
@@ -75,12 +75,13 @@ def _buffer(device, name, shape, dtype):
 
 
 class _Proj:
-    """One projection (gate, up or down) of all experts of a layer, stacked."""
+    """One projection (gate, up or down) of all experts of a layer, stacked. The trellis of the experts in `host` lives
+    in pinned host RAM (UVA view, see moe_host.py); the kernels reach every expert through the pointer tables."""
 
-    def __init__(self, name, per_expert: list[dict], device):
-        def stack(key, dtype=None):
+    def __init__(self, name, per_expert: list[dict], device, host=frozenset()):
+        def stack(key, dtype=None, ids=None):
             # 0.3.0: stack on the CPU and copy once (512 experts x 48 layers = ~100k tiny H2D copies took ~15 min with Flash-Next)
-            ts = [d[key] for d in per_expert]
+            ts = [per_expert[e][key] for e in (range(len(per_expert)) if ids is None else ids)]
             if all(t.device.type == "cpu" for t in ts):
                 t = torch.stack(ts)
                 if dtype is not None:
@@ -90,24 +91,47 @@ class _Proj:
             if dtype is not None:
                 ts = [t.to(dtype) for t in ts]
             return torch.stack(ts).contiguous()
-        self.trellis = stack("trellis")                       # (E, in/16, out/16, 16*K) int16
+        E = len(per_expert)
+        self.E, self.device = E, device
+        host = sorted(e for e in host if 0 <= e < E)
+        gpu = [e for e in range(E) if e not in set(host)]
+        # where each expert's trellis is: (tensor, row); a layer with no host experts keeps one stacked VRAM tensor
+        self._gpu_tr = stack("trellis", ids=gpu) if gpu else None                     # (E_gpu, in/16, out/16, 16*K) int16
+        self._host_tr = moe_host.to_host(stack("trellis", ids=host)) if host else None
+        self.host_bytes = self._host_tr.numel() * self._host_tr.element_size() if host else 0
+        self._where = {}
+        for i, e in enumerate(gpu):
+            self._where[e] = (self._gpu_tr, i)
+        for i, e in enumerate(host):
+            self._where[e] = (self._host_tr, i)
+        self.trellis = self._gpu_tr if not host else None   # whole stack only when it exists in one piece
         self.suh = stack("suh", torch.half)                   # (E, in)
         self.svh = stack("svh", torch.half)                   # (E, out)
         self.mcg = "mcg" in per_expert[0]
         self.mul1 = "mul1" in per_expert[0]
         if any(("mcg" in d) != self.mcg or ("mul1" in d) != self.mul1 for d in per_expert):
             raise RuntimeError(f"{name}: experts do not share the same codebook")
-        k = self.trellis.shape[-1] / 16
+        k = per_expert[0]["trellis"].shape[-1] / 16
         self.K = int(k) if float(k).is_integer() else k
         self.ic, self.oc = self.suh.shape[1], self.svh.shape[1]
-        E = self.trellis.shape[0]
         def ptrs(t):
             return torch.tensor([t.data_ptr() + e * t.stride(0) * t.element_size() for e in range(E)],
                                 dtype=torch.long, device=device)
-        self.p_trellis, self.p_suh, self.p_svh = ptrs(self.trellis), ptrs(self.suh), ptrs(self.svh)
+        self.p_trellis = torch.tensor([t.data_ptr() + i * t.stride(0) * t.element_size()
+                                       for t, i in (self._where[e] for e in range(E))], dtype=torch.long, device=device)
+        self.p_suh, self.p_svh = ptrs(self.suh), ptrs(self.svh)
+
+    @staticmethod
+    def expert_bytes(per_expert: list[dict]) -> int:
+        t = per_expert[0]["trellis"]
+        return t.numel() * t.element_size()
+
+    def tr(self, e):
+        t, i = self._where[e]
+        return t[i]
 
     def gemm(self, x, e):
-        return torch.ops.quantpack.exl3_gemm(x, self.trellis[e], self.suh[e], self.svh[e], self.oc,
+        return torch.ops.quantpack.exl3_gemm(x, self.tr(e), self.suh[e], self.svh[e], self.oc,
                                              float(self.K), self.mcg, self.mul1)
 
 
@@ -117,7 +141,7 @@ class _Experts:
         self.prefix, self.gate, self.up, self.down = prefix, gate, up, down
         self.gateless = gateless       # ReLU² without gate (NemotronH): gate is up, and the kernel ignores it
         self.out_scale = 1.0           # set by a family hook (see hooks.py)
-        self.E = gate.trellis.shape[0]
+        self.E = gate.E
         self.H, self.I = gate.ic, gate.oc
         cbs = [(p.mcg, p.mul1) for p in (gate, up, down)]
         if not (cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True))):
@@ -144,7 +168,7 @@ class _Experts:
                 or g.K != u.K or any(not isinstance(k, int) and not g.mul1 for k in (g.K, d.K))
                 or any(n % 128 for n in (g.ic, g.oc, d.oc))):
             return False
-        dev = g.trellis.device
+        dev = g.device
         slots = self.COOP_ROWS * 16               # room for top-k up to 16
         smax = 4 * slots
         self.c_had_g = _buffer(dev, "c_had_g", (slots, g.ic), torch.half)
@@ -255,7 +279,7 @@ class _Experts:
                 from exllamav3.modules.moe_batch_recon import BatchReconLayer
                 g, u, d = self.gate, self.up, self.down
                 r = BatchReconLayer((g.ic, g.oc, g.K), (u.ic, u.oc, u.K), (d.ic, d.oc, d.K),
-                                    (g.mcg, g.mul1), (u.mcg, u.mul1), (d.mcg, d.mul1), "silu", 0.0, g.trellis.device,
+                                    (g.mcg, g.mul1), (u.mcg, u.mul1), (d.mcg, d.mul1), "silu", 0.0, g.device,
                                     {"g": (g.suh, g.svh), "u": (u.suh, u.svh), "d": (d.suh, d.svh)})
                 r.set_static_pointers(g.p_trellis, u.p_trellis, d.p_trellis)
             except Exception as e:  # older exllamav3 or an unsupported layer: keep the virtual path
@@ -351,7 +375,10 @@ class _Experts:
 
 @torch.library.custom_op("quantpack::exl3_moe", mutates_args=())
 def _moe_op(x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, idx: int) -> torch.Tensor:
-    return _LAYERS[idx].forward(x, topk_ids, topk_weights).to(x.dtype)
+    ex = _LAYERS[idx]
+    if moe_host.STATS is not None:
+        moe_host.STATS.add(ex.prefix, ex.E, topk_ids)
+    return ex.forward(x, topk_ids, topk_weights).to(x.dtype)
 
 
 @_moe_op.register_fake
@@ -430,7 +457,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             experts = [local[i] for i in range(len(local))]
             layer.exl3_emap = em.to(device=device, dtype=torch.long)
         up_key = gateless_up_key(store, experts)
-        projs = {}
+        projs, host, nb = {}, None, 0
         for proj in ("up_proj", "down_proj") if up_key else ("gate_proj", "up_proj", "down_proj"):
             key = up_key if proj == "up_proj" and up_key else proj
             per = []
@@ -439,7 +466,12 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 if "trellis" not in d:
                     raise RuntimeError(f"{self.prefix}: expert {e} {proj} missing (unquantized experts?)")
                 per.append(d)
-            projs[proj] = _Proj(f"{self.prefix}.{proj}", per, device)
+            if host is None:   # the same experts of every projection go to host RAM (the plan counts all three)
+                n_proj = 2 if up_key else 3
+                host = moe_host.host_experts(self.prefix, len(per), n_proj * _Proj.expert_bytes(per))
+            projs[proj] = _Proj(f"{self.prefix}.{proj}", per, device, host)
+            nb += projs[proj].host_bytes
+        moe_host.note(self.prefix, len(host or ()), nb)
         if up_key:
             projs["gate_proj"] = projs["up_proj"]   # the kernel does not read gate in relu² mode; it only needs its shapes
         layer.exl3_store = None
