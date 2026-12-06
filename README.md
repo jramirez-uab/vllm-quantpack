@@ -3,6 +3,49 @@
 **Experimental, early stage.** A vLLM general plugin that serves EXL3 (exllamav3 trellis) checkpoints, and the
 model-family fixes they need, in stock vLLM: no patch to vLLM, no per-model plugin.
 
+## Qwen4
+
+Qwen4 is served by vLLM main with PR [#71659](https://github.com/vllm-project/vllm/pull/71659); the plugin adds:
+
+- **EXL3 packs** (exllamav3 1.7.0+): linear layers, routed experts and MTP head as in any EXL3 pack. exllamav3 stores
+  the hashed n-gram (PLE) table in its own quantized format, which vLLM's Qwen4 model refuses. `tools/exl3_ngram_bf16.py
+  SOURCE_DIR EXL3_DIR OUT_DIR` builds a directory that vLLM loads: the EXL3 weights plus the source BF16 n-gram tensors
+  (linked, not copied, when they sit in files of their own) and a matching index. The table (~41 GB in BF16) can then
+  be served from outside the GPU by [service-ple](https://github.com/jramirez-uab/service-ple), so only the rows each
+  token needs are read.
+- **Packed QSA KV cache**: `--kv-cache-dtype k8v4_per_token_head` or `int4_per_token_head` as the main KV cache of its
+  QSA sparse attention, 392 and 264 bytes per token and KV head at head size 256 against 1024 in bf16. A split-K
+  Triton kernel reads the packed cache directly (the Hadamard rotation and the gate run inside it; int8 keys are
+  loaded token-major and transposed in registers). Prefill launch settings are tuned for sm_86 and sm_89; other GPUs
+  keep vLLM's. Options in [Qwen4 QSA KV cache](#qwen4-qsa-kv-cache).
+- **Speed**: the fused decode MoE, prefill tiers and INT8 prefill of [EXL3 speed](#exl3-speed) were measured on it.
+- **Small GPUs**: experts can go to host RAM ([MoE experts in host RAM](#moe-experts-in-host-ram)), placed by how often
+  they are routed.
+
+Measured with Qwen4-35B-A3B:
+
+| Setup | Context | Prefill, tokens/s | Decode, tokens/s | Needle |
+|---|---|---|---|---|
+| EXL3 3.0 bpw, RTX 3090 24 GB | 71k prompt | ~4,750 | ~140 | |
+| EXL3 2.4 bpw, RTX 5060 Ti 16 GB, `int4_per_token_head`, MTP 1, every expert in VRAM | 262,144 | 2,300-2,400 | 90-118 | |
+| same, 2 sessions of 262,144 with 2.05 GiB of experts in RAM | 2 x 262,144 | 900-1,350 each with two at once | ~60 (39 + 39 with two) | 2 of 2 at 259k at once |
+| GPTQ, L40S 48 GB, `k8v4_per_token_head`, MTP 1 | 524,288 | 6,774 / 6,413 / 5,976 at 16k / 128k / 491k | 102 / 98 / 97 | 8 of 8 |
+
+A 16 GB setup (vision off; with vision, move ~0.6 GiB of experts to RAM):
+
+```
+VLLM_DISABLE_SHARED_EXPERTS_STREAM=1 vllm serve QWEN4_EXL3_DIR --served-model-name qwen4 \
+  --max-model-len 262144 --max-num-seqs 1 --kv-cache-memory=2120000000 --max-num-batched-tokens 1024 \
+  --kv-cache-dtype int4_per_token_head --compilation-config '{"max_cudagraph_capture_size":4}' \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":1}' --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4 \
+  --additional-config '{"service_ple":"unix:/run/service-ple/agente.sock"}'
+```
+
+`QWEN4_EXL3_DIR` is the output of `tools/exl3_ngram_bf16.py`. The last line hands the n-gram table to a local
+service-ple agent; without it the BF16 table has to fit in VRAM, which a 16 GB GPU cannot do. Keep `max_cudagraph_capture_size` at least
+sessions x (1 + MTP tokens).
+
 ## What it does
 
 - Registers `quant_method: "exl3"`, so `vllm serve <repo>` loads EXL3 packs with no extra flag:
@@ -37,18 +80,10 @@ model-family fixes they need, in stock vLLM: no patch to vLLM, no per-model plug
   speculative decoding and on GPUs below sm_89: see [TurboQuant KV cache](#turboquant-kv-cache).
 - A KV cache with int8 keys and int4 values (`--kv-cache-dtype k8v4_per_token_head`): closer to fp8 in quality than
   int4, 1.3 times the tokens of fp8 in the same memory, at int4 speed: see [k8v4 KV cache](#k8v4-kv-cache).
-- Qwen4 (`Qwen4MoeForConditionalGeneration`, vLLM main with PR #71659): `k8v4_per_token_head` and
-  `int4_per_token_head` as the main KV cache of its QSA sparse attention (392 and 264 bytes per token and KV head at
-  head size 256, against 1024 in bf16), with a split-K Triton kernel that reads the packed cache directly (the
-  Hadamard rotation and the gate run inside it; int8 keys are loaded token-major and transposed in registers).
-  Prefill launch settings are tuned per GPU for sm_86 and sm_89; other GPUs keep vLLM's settings. Options in
-  [Qwen4 QSA KV cache](#qwen4-qsa-kv-cache).
+- **Qwen4** (`Qwen4MoeForConditionalGeneration`, e.g. Qwen4-35B-A3B): EXL3 packs from exllamav3 1.7, packed int8/int4
+  KV caches for its QSA sparse attention, MTP, and 262,144-token sessions on a 16 GB GPU: see [Qwen4](#qwen4).
 - Routed EXL3 experts in host RAM, read in place by the GPU kernels, to fit a MoE pack on a smaller GPU: see
   [MoE experts in host RAM](#moe-experts-in-host-ram).
-- `tools/exl3_ngram_bf16.py`: exllamav3 1.7 stores the Qwen4 n-gram (PLE) table in its own quantized format, which
-  vLLM cannot read. The tool builds a directory that vLLM loads: the EXL3 weights plus the source BF16 n-gram tensors
-  (linked, not copied, when they sit in files of their own) and a matching index. With service-ple the table is then
-  served remotely.
 
 ## MoE experts in host RAM
 
