@@ -138,9 +138,10 @@ class _Experts:
     COOP_ROWS = 8
 
     def _coop_ok(self, ext):
+        # exllamav3 (1.6.8+) ships half-integer (1.5/2.5/3.5 bpw) coop instances for the mul1 codebook
         g, u, d = self.gate, self.up, self.down
         if (self.COOP_TOKENS <= 0 or self.gateless or not hasattr(ext, "exl3_moe_coop")
-                or g.K != u.K or any(not isinstance(k, int) for k in (g.K, d.K))
+                or g.K != u.K or any(not isinstance(k, int) and not g.mul1 for k in (g.K, d.K))
                 or any(n % 128 for n in (g.ic, g.oc, d.oc))):
             return False
         dev = g.trellis.device
