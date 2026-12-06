@@ -10,7 +10,11 @@ model-family fixes they need, in stock vLLM: no patch to vLLM, no per-model plug
   - `lm_head` as an EXL3 tensor (`head_bits`) or dense;
   - `embed_tokens` as int8 rows with a per-row scale, or int4 with a scale per group of 128 columns, dequantized on the gathered rows
     (convert a pack's bf16 table with `python -m vllm_quantpack.tools.embed_quant SRC DST --bits {4,8}`);
-  - routed MoE experts on exllamav3's fused kernel, capturable in CUDA graphs;
+  - routed MoE experts on exllamav3's fused kernels, capturable in CUDA graphs and with no host sync per layer:
+    the fused decode MoE (`exl3_moe_coop`, integer and half-integer bitrates) for decode and MTP steps, and
+    "virtual experts" in 16/32/64-row tiers for prefill;
+  - INT8 prefill for large chunks and one sliced launch for the shards of fused projections (q/k/v, gate/up) at
+    decode sizes: see [EXL3 speed](#exl3-speed);
   - tensor parallelism for dense layers (`-tp N`) and expert parallelism for MoE (`-tp N --enable-expert-parallel`).
 - Model-family fixes:
   - **Qwen 3.5 / 3.6 / 3.8**: the vision tower's duplicated attention tensors;
@@ -35,8 +39,10 @@ model-family fixes they need, in stock vLLM: no patch to vLLM, no per-model plug
   int4, 1.3 times the tokens of fp8 in the same memory, at int4 speed: see [k8v4 KV cache](#k8v4-kv-cache).
 - Qwen4 (`Qwen4MoeForConditionalGeneration`, vLLM main with PR #71659): `k8v4_per_token_head` and
   `int4_per_token_head` as the main KV cache of its QSA sparse attention (392 and 264 bytes per token and KV head at
-  head size 256, against 1024 in bf16), with a split-K Triton kernel that reads the packed cache directly. Prefill
-  launch settings are tuned per GPU for sm_86 and sm_89; other GPUs keep vLLM's settings.
+  head size 256, against 1024 in bf16), with a split-K Triton kernel that reads the packed cache directly (the
+  Hadamard rotation and the gate run inside it; int8 keys are loaded token-major and transposed in registers).
+  Prefill launch settings are tuned per GPU for sm_86 and sm_89; other GPUs keep vLLM's settings. Options in
+  [Qwen4 QSA KV cache](#qwen4-qsa-kv-cache).
 - Routed EXL3 experts in host RAM, read in place by the GPU kernels, to fit a MoE pack on a smaller GPU: see
   [MoE experts in host RAM](#moe-experts-in-host-ram).
 - `tools/exl3_ngram_bf16.py`: exllamav3 1.7 stores the Qwen4 n-gram (PLE) table in its own quantized format, which
@@ -60,11 +66,67 @@ bulk of an expert's bytes); `suh`/`svh` stay in VRAM.
 | `VLLM_QUANTPACK_MOE_HOST_POLICY` | `layers`: whole layers from the first (what `--cpu-offload-gb` does); `freq`: the least-routed experts of the whole model (default when a frequency file is given) |
 | `VLLM_QUANTPACK_MOE_HOST_FREQ` | routing counts per layer, written by `VLLM_QUANTPACK_MOE_STATS` |
 | `VLLM_QUANTPACK_MOE_STATS` | write those counts to this JSON file (run with `--enforce-eager`) |
+| `VLLM_QUANTPACK_MOE_STATS_EVERY` | write the file every N calls of the first MoE layer (default 1) |
 
 The PCIe traffic per token is the routed share of the host experts, so the policy decides what a given amount of
 freed VRAM costs: on Qwen4-35B-A3B, 1.5 GiB placed by `freq` carries 2.6% of the routing, against 16% with `layers`.
 Each layer logs how many of its experts went to host RAM and their size. The budget is counted in experts of the first
 planned layer, which is exact for packs whose experts share one bitrate.
+
+Decode reads the host experts over PCIe at every token they are routed to, so it slows down with the routed share:
+Qwen4-35B-A3B 2.4 bpw on an RTX 5060 Ti decodes ~60 tokens/s with 2.05 GiB in RAM (`freq`), against
+90-118 with every expert in VRAM.
+
+## EXL3 speed
+
+What the plugin adds on top of exllamav3's kernels, measured on Qwen4-35B-A3B EXL3 on an RTX 3090:
+
+- **Fused decode MoE.** Steps of up to 16 tokens (decode, MTP verification) run the routed experts in exllamav3's
+  `exl3_moe_coop`, two launches per layer, also for half-integer bitrates (1.5/2.5/3.5 bpw with the mul1 codebook,
+  exllamav3 1.6.8+). The input conversions (bf16/int32/fp32 to fp16/int64/fp16) are one Triton launch, bitwise equal to
+  the torch path. Decode 98 -> 124 tokens/s at 3.0 bpw; 113 -> 137 at 2.5 bpw experts; +2 % from the one-launch inputs.
+- **Prefill MoE without host syncs.** Every expert is cut on the GPU into virtual experts of 16, 32 or 64 rows that
+  point to the same weights, and the fused kernel runs once per tier. Chunks of 4096+ rows send the heavily loaded
+  experts through exllamav3's batched reconstruct tier (one host sync per layer, +3 % prefill at 8192-row chunks).
+  The tiers add their outputs atomically, so the last bits of a prefill change from run to run.
+- **INT8 prefill.** Above 144 rows, mul1 tensors up to 6 bits run as INT8 GEMMs instead of rebuilding fp16 weights:
+  prefill +14 % at 71k tokens, 220 MiB more free VRAM, KLD 0.0187 -> 0.0202 (3.0 bpw).
+- **Fused projections.** The shards of a fused layer (q/k/v, gate/up, GDN qkv/z) run as one sliced `exl3_mgemm` launch
+  at up to 32 rows (exllamav3 1.7.0+; +4.6 % per decode step), and above that write their columns of one output in place
+  instead of a `torch.cat` (+1 % prefill, 40 MiB more free VRAM).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `VLLM_QUANTPACK_MOE_COOP_TOKENS` | `16` | steps of up to this many tokens use the fused decode MoE; `0` off |
+| `VLLM_QUANTPACK_MOE_COOP_PREP` | `1` | `0` goes back to the torch input conversions |
+| `VLLM_QUANTPACK_MOE_VIRTUAL` | `1` | `0` runs prefill experts one by one (host sync per layer) |
+| `VLLM_QUANTPACK_MOE_RECON` | `4096` | minimum chunk rows for the batched reconstruct tier; `1` every chunk, `0` off |
+| `VLLM_QUANTPACK_EXL3_INT8_PREFILL` | `1` | `0` uses the fp16 reconstruct + GEMM path above 144 rows |
+| `VLLM_QUANTPACK_EXL3_SLICED` | `1` | `0` runs the shards of fused projections one by one |
+| `VLLM_QUANTPACK_EXL3_SLICED_ROWS` | `32` | maximum rows for the sliced launch |
+
+## Qwen4 QSA KV cache
+
+`--kv-cache-dtype k8v4_per_token_head` or `int4_per_token_head` on Qwen4 (vLLM main with PR #71659) packs the main
+KV cache of its QSA sparse attention and reads it in a split-K Triton kernel. Checked against a dequantized reference
+(relative error 0.0074 for both formats).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `VLLM_QUANTPACK_QSA_ROWMAJOR` | `1` | token-major int8 key tiles (exact; -16 % prefill and -15-20 % decode time on an A40) |
+| `VLLM_QUANTPACK_QSA_Q8` | `0` | `1` quantizes the query to int8 for QK^T on int8 tensor cores (-4-7 % time, KLD +5 %) |
+
+## Inkling 2 options
+
+| Variable | Default | Effect |
+|---|---|---|
+| `VLLM_QUANTPACK_INKLING2_COOP` | `1` | `0` turns off the fused decode kernel for the softcapped experts |
+| `VLLM_QUANTPACK_INKLING2_COOP_NATIVE` | `1` | use exllamav3's native softcapped `exl3_moe_coop` (1.6.8+); `0` builds the plugin's own |
+| `VLLM_QUANTPACK_INKLING2_COOP_TOKENS` | `64` | steps of up to this many tokens use the fused decode kernel |
+| `VLLM_QUANTPACK_INKLING2_GRAPH_TOKENS` | `256` | steps of up to this many tokens use the CUDA-graph capturable expert path (keep `max_cudagraph_capture_size` at or below it) |
+| `VLLM_QUANTPACK_INKLING2_KVQ` | `1` | `0` disables the `int4_per_token_head` / `k8v4_per_token_head` caches in its attention |
+| `VLLM_QUANTPACK_INKLING2_KV_BLOCK` | `1024` | tokens per block of the packed caches |
+| `VLLM_QUANTPACK_INKLING2_KV_HADAMARD` | `1` | `0` stores int4 keys without the randomized Hadamard rotation |
 
 ## int4 KV cache
 
@@ -181,7 +243,9 @@ gives 88 at 260k on the RTX PRO 6000). Prefill is at fp8 speed. For long session
 - vLLM 0.34 (0.31 and 0.33 also work; `k8v4_per_token_head` needs 0.33 or newer). vLLM 0.34 moved the Qwen 3.5 / 3.6
   model to a new module: use 0.1.6 or newer of this plugin there, or the vision tower fails to load with
   `There is no module or parameter named 'blocks.0.attn.k_proj' in Qwen3_VisionTransformer`.
-- exllamav3 1.6.5 or newer (1.6.8 for packs made by exllamav3 1.6.8 and for its native Inkling 2 fused MoE kernel),
+- For Qwen4: vLLM main with PR [#71659](https://github.com/vllm-project/vllm/pull/71659).
+- exllamav3 1.6.5 or newer (1.6.8 for packs made by exllamav3 1.6.8, for its native Inkling 2 fused MoE kernel and for
+  the fused decode MoE of half-integer bitrates; 1.7.0 for Qwen4 packs and the sliced launch of fused projections),
   as the prebuilt wheel that matches your torch and CUDA. The prebuilt wheels are on the
   [exllamav3 releases](https://github.com/turboderp-org/exllamav3/releases) page; PyPI only has a generic wheel that
   compiles the CUDA kernels on first use (it needs a CUDA toolkit and takes a while). For vLLM 0.31 (torch 2.13.0, CUDA 13):
@@ -234,7 +298,8 @@ environment, uninstall it, or load only this plugin with `VLLM_PLUGINS=quantpack
 | SenseNova Loop (EXL3, vision, MTP) | served on stock vLLM 0.34.0: 262,144 tokens, 2 sessions in 24 GB with `k8v4_per_token_head`; logits identical to the patched PR build (same top-1 agreement and mean \|dlogprob\| on the reference prompt) |
 | Inkling 2 (EXL3, vision, DSpark MTP) | served on the vLLM nightly above (A40 and RTX 3090): 262,144 tokens with `k8v4_per_token_head` and MTP 7; logits match the patched nightly build (top-1 2870/2873, mean \|dlogprob\| 0.006) |
 | Qwen4 QSA with `k8v4_per_token_head` / `int4_per_token_head` | kernel checked against a dequantized reference (relative error 0.0074, both formats) on an RTX 3090 and an L40S; Qwen4-35B-A3B GPTQ served on an L40S with k8v4, MTP 1 and 524,288 tokens: 8-fact needle 8 of 8, prefill 6774 / 6413 / 5976 tokens/s and decode 102 / 98 / 97 tokens/s at 16k / 128k / 491k (sm_89 tuning came after this run) |
-| Qwen4 EXL3 (exllamav3 1.7) | a small test Qwen4 in EXL3 3.0 loads with `tools/exl3_ngram_bf16.py`, also with MTP 1, `k8v4_per_token_head` and the table through service-ple: prompt logprobs match the BF16 model (KL 0.0003); the 35B-A3B is being tested |
+| Qwen4 EXL3 (exllamav3 1.7) | a small test Qwen4 in EXL3 3.0 loads with `tools/exl3_ngram_bf16.py`, also with MTP 1, `k8v4_per_token_head` and the table through service-ple: prompt logprobs match the BF16 model (KL 0.0003). Qwen4-35B-A3B served: 3.0 bpw on an RTX 3090 (decode ~140 tokens/s, prefill ~4.7k tokens/s at 71k); 2.4 bpw on a 16 GB RTX 5060 Ti with 262,144 tokens, MTP 1 and `int4_per_token_head` (decode 90-118, prefill 2.3-2.4k tokens/s, every expert in VRAM) |
+| EXL3 MoE experts in host RAM | decode bitwise equal to the all-VRAM layer, prefill within the atomic-sum noise (RTX 5060 Ti); served greedy with 1.4 GiB in RAM, completions and logprobs identical to all-VRAM; 2 sessions of 262,144 tokens with 2.05 GiB in RAM: 2 needles at 259k found at once |
 | Every published JRamirez-UAB checkpoint | each served with its card's Quick start command on a clean vLLM 0.31 + exllamav3 1.5.1 install: text, image and tool call answered |
 
 ## Credits
