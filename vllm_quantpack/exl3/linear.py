@@ -204,6 +204,8 @@ class Exl3LinearMethod(LinearMethodBase):
     def __init__(self, quant_config: Exl3Config, prefix: str = ""):
         self.quant_config = quant_config
         self.prefix = prefix
+        # The engine process gets Exl3Config unpickled (no __init__), so the filter is (re)installed here too.
+        _quiet_fp16_widening()
 
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
                        input_size, output_size, params_dtype, **extra_weight_attrs):
