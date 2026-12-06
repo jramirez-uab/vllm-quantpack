@@ -23,6 +23,7 @@ with what qwen38_exl3_vision 0.4.1 used to add on top by monkeypatching:
 """
 from typing import Any
 
+import logging
 import os
 
 import torch
@@ -40,6 +41,32 @@ from .tp_ranges import col_ranges, logical_parts, on_block, padded_shard_cols, r
 logger = init_logger("vllm.quantpack.exl3")
 
 LINEAR_SUFFIXES = ("trellis", "suh", "svh", "mcg", "mul1", "weight")
+# The checkpoint dtype of each EXL3 part. vLLM warns when a tensor's dtype differs from its parameter's, so each
+# placeholder takes the dtype its tensor has on disk (None = the model dtype: a plain `weight` follows the layer).
+SUFFIX_DTYPES = {"trellis": torch.int16, "suh": torch.half, "svh": torch.half, "mcg": torch.int32, "mul1": torch.int32}
+
+
+class _Fp16WideningFilter(logging.Filter):
+    """Demote vLLM's dtype-mismatch warning for fp16 checkpoint tensors loaded into bf16 parameters to debug.
+
+    exllamav3 writes the tensors it leaves unquantized (norms, router, gates, vision blocks) as fp16 copies of the bf16
+    originals, so loading them back into the bf16 model is a bf16 -> fp16 -> bf16 round trip: one warning per tensor
+    (hundreds per start) with nothing to act on. Every other dtype mismatch still warns.
+    """
+
+    def filter(self, record):
+        if (record.levelno == logging.WARNING and str(record.msg).startswith("Attempted to load weight")
+                and isinstance(record.args, tuple) and len(record.args) == 3
+                and record.args[1] == torch.float16 and record.args[2] == torch.bfloat16):
+            record.levelno, record.levelname = logging.DEBUG, "DEBUG"
+            return logging.getLogger(record.name).isEnabledFor(logging.DEBUG)
+        return True
+
+
+def _quiet_fp16_widening():
+    lg = logging.getLogger("vllm.model_executor.models.utils")
+    if not any(isinstance(f, _Fp16WideningFilter) for f in lg.filters):
+        lg.addFilter(_Fp16WideningFilter())
 
 EXLLAMAV3_MISSING = (
     "vllm-quantpack needs the exllamav3 CUDA extension to serve EXL3 checkpoints, and importing it failed: {err}\n"
@@ -61,11 +88,11 @@ class Exl3ShardParam(BasevLLMParameter):
     the layer's legacy loader would assert the placeholder's shape against the incoming tensor.
     """
 
-    def __new__(cls, **kwargs):
-        return super().__new__(cls, data=torch.empty(0))
+    def __new__(cls, suffix: str = "", **kwargs):
+        return super().__new__(cls, data=torch.empty(0, dtype=SUFFIX_DTYPES.get(suffix)))
 
     def __init__(self, suffix: str):
-        super().__init__(data=torch.empty(0), weight_loader=_capture)
+        super().__init__(data=torch.empty(0, dtype=SUFFIX_DTYPES.get(suffix)), weight_loader=_capture)
         # A dict rather than a fixed list: the number of EXL3 tensors behind a fused layer is not its output-partition
         # count (vLLM builds in_proj_qkvz with four partitions while the pack has two tensors).
         self.shards: dict[int, torch.Tensor] = {}
@@ -112,6 +139,7 @@ class Exl3Config(QuantizationConfig):
         self.full_config = full_config
         # which module prefixes actually carry a trellis, from the pack's own manifest (normalised)
         self.quantized = manifest_prefixes(full_config.get("tensor_storage") or {})
+        _quiet_fp16_widening()
 
     def __repr__(self):
         return (f"Exl3Config(bits={self.bits}, codebook={self.codebook!r}, "
