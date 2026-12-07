@@ -233,6 +233,16 @@ def patch_qsa(logger):
     impl_cls, attn_cls = qm.Qwen4ExpQSAImpl, qm.Qwen4ExpQSAAttention
     if getattr(impl_cls, "_quantpack_packed_kv", False):
         return True
+    # The packed main cache needs the sparse-cache layer config API (vLLM main / the QSA PRs); a release without it
+    # (vLLM 0.34.0 has only get_kv_cache_spec) keeps the stock QSA caches instead of failing the plugin load.
+    missing = [n for n, ok in (("Qwen4ExpQSAAttention.get_kv_cache_config", hasattr(attn_cls, "get_kv_cache_config")),
+                               ("SparseCacheRole", hasattr(qm, "SparseCacheRole")),
+                               ("FullAttentionManager", hasattr(qm, "FullAttentionManager")),
+                               ("AttentionSpec", hasattr(qm, "AttentionSpec"))) if not ok]
+    if missing:
+        logger.info("vllm-quantpack: Qwen4Exp QSA packed KV not available on this vLLM (missing %s)",
+                    ", ".join(missing))
+        return False
     for lst in (qm.Qwen4ExpQSABackend.supported_kv_cache_dtypes,
                 getattr(getattr(common_indexer, "QSAIndexerBackend", None), "supported_kv_cache_dtypes", None)):
         if isinstance(lst, list):
