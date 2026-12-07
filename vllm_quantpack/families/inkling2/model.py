@@ -187,7 +187,7 @@ class Exl3Inkling2Experts(nn.Module):
                 or any(n % 128 for n in (g.ic, g.oc, d.oc)) or g.ic != self.hidden_size):
             return
         from . import coop
-        mod = coop.load(ks)
+        mod = coop.load()
         if mod is not None:
             self.coop = mod
             self.coop_scratch = coop.Scratch.get(device, g.ic, g.oc, d.oc, self.topk)

@@ -157,7 +157,6 @@ KV cache of its QSA sparse attention and reads it in a split-K Triton kernel. Ch
 | Variable | Default | Effect |
 |---|---|---|
 | `VLLM_QUANTPACK_INKLING2_COOP` | `1` | `0` turns off the fused decode kernel for the softcapped experts |
-| `VLLM_QUANTPACK_INKLING2_COOP_NATIVE` | `1` | use exllamav3's native softcapped `exl3_moe_coop` (1.6.8+); `0` builds the plugin's own |
 | `VLLM_QUANTPACK_INKLING2_COOP_TOKENS` | `64` | steps of up to this many tokens use the fused decode kernel |
 | `VLLM_QUANTPACK_INKLING2_GRAPH_TOKENS` | `256` | steps of up to this many tokens use the CUDA-graph capturable expert path (keep `max_cudagraph_capture_size` at or below it) |
 | `VLLM_QUANTPACK_INKLING2_KVQ` | `1` | `0` disables the `int4_per_token_head` / `k8v4_per_token_head` caches in its attention |
