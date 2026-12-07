@@ -191,8 +191,9 @@ def test_host_experts_match_vram_experts_bit_for_bit(experts, T, request):
     out = hx.forward(x, ids, w)
     torch.cuda.synchronize()
     diff = (out.float() - ref.float()).abs().max().item()
-    if T <= 16:
+    if T <= 16 and ex.coop:
         assert torch.equal(out, ref), f"max abs diff {diff:.3e}"
     else:
-        # atomic-add ordering noise: 1.2e-7 measured (Qwen4 2.4 bpw, RTX 5060 Ti, 300 and 2048 rows)
+        # atomic-add ordering noise (prefill tiers, and decode when the layer has no coop kernel, e.g. mcg packs):
+        # 1.2e-7 measured (Qwen4 2.4 bpw, RTX 5060 Ti, 300 and 2048 rows), 6e-8 (Ornith/Nemotron mcg packs, 3090)
         assert diff < 1e-6, f"max abs diff {diff:.3e}"
